@@ -2940,6 +2940,10 @@ impl ChannelStore for SqliteChannelStore {
                 query.push(" AND coalesce(c.agent_id, a.agent_id) = ");
                 query.push_bind(agent_id.uuid());
             }
+            if let Some(provider) = filter.provider {
+                query.push(" AND c.provider = ");
+                query.push_bind(provider.as_str());
+            }
         };
         let mut count = scoped(
             "SELECT count(*) FROM channel_connections c LEFT JOIN channel_apps a \

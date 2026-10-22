@@ -1681,6 +1681,7 @@ export const ChannelConnectionListQuery = PageQuery.extend({
   agent_id: idSchema("agent")
     .optional()
     .describe("Only this agent's connections. A malformed or unknown ID matches nothing."),
+  provider: z.string().optional().describe("Only this provider's connections. An unknown provider matches nothing."),
 });
 export type ChannelConnectionListQuery = z.infer<typeof ChannelConnectionListQuery>;
 
@@ -1787,7 +1788,7 @@ export type ChannelConnectionEventResult = z.infer<typeof ChannelConnectionEvent
  * `send_id` when an answer was lost, so treat a repeat as the first.
  * Answer `message.post` with `{ "message_id": "…" }`, your ID for it; any
  * `2xx` is done. `429` waits, `5xx` and timeouts are tried again, `401` or
- * `403` stop the connection's calls, `404` on a delete is done.
+ * `403` refuse that call (the next is still made), `404` on a delete is done.
  */
 export const CustomChannelDelivery = named(
   "CustomChannelDelivery",
@@ -1988,7 +1989,8 @@ export type CreatedChannelConnection = z.infer<typeof CreatedChannelConnection>;
  * (`422 approval_required_by_policy`), and `approval_required` within
  * `tools` (`422 approval_outside_grant`). `senders: listed` needs a
  * `sender_list` (`422 sender_list_required`) of addresses each once
- * (`422 duplicate_sender`); `audience_conversations` must be this
+ * (`422 duplicate_sender`), and not on a `custom` connection, whose chat
+ * gives no emails (`422 senders_not_supported`); `audience_conversations` must be this
  * connection's (`422 unknown_conversation`).
  */
 export const PutAgentChannelInput = z.object({

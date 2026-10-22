@@ -365,42 +365,45 @@ export function AgentChannelSettings({
         </Group>
 
         <Group title="Who may talk to it" description="Checked before anything wakes it.">
-          <div className="space-y-2 py-3">
-            <ChoiceCards<ChannelSenders>
-              label="Who may talk to it"
-              value={draft.senders}
-              onValueChange={(v) => set("senders", v)}
-              className="sm:grid-cols-2"
-              options={[
-                choice("anyone", "Anyone in the team", "Every person in the team who can reach it.", readOnly),
-                choice(
-                  "listed",
-                  "Only people you list",
-                  "By the email address on their profile in the team.",
-                  readOnly,
-                ),
-              ]}
-            />
-            {draft.senders === "listed" ? (
-              <div className="space-y-1.5 pt-1">
-                <Label htmlFor={fid("sender-list")}>Email addresses</Label>
-                <Textarea
-                  id={fid("sender-list")}
-                  rows={4}
-                  className="font-mono text-sm"
-                  placeholder={"ana@example.com\nbruno@example.com"}
-                  aria-invalid={Boolean(errors.sender_list)}
-                  value={draft.senderText}
-                  onChange={(e) => set("senderText", e.target.value)}
-                />
-                {errors.sender_list ? (
-                  <FieldError message={errors.sender_list} />
-                ) : (
-                  <p className="text-xs text-muted-foreground">One per line, up to 500.</p>
-                )}
-              </div>
-            ) : null}
-          </div>
+          {/* A custom chat gives no emails, so it can't be held to a sender list. */}
+          {connection.provider === "custom" ? null : (
+            <div className="space-y-2 py-3">
+              <ChoiceCards<ChannelSenders>
+                label="Who may talk to it"
+                value={draft.senders}
+                onValueChange={(v) => set("senders", v)}
+                className="sm:grid-cols-2"
+                options={[
+                  choice("anyone", "Anyone in the team", "Every person in the team who can reach it.", readOnly),
+                  choice(
+                    "listed",
+                    "Only people you list",
+                    "By the email address on their profile in the team.",
+                    readOnly,
+                  ),
+                ]}
+              />
+              {draft.senders === "listed" ? (
+                <div className="space-y-1.5 pt-1">
+                  <Label htmlFor={fid("sender-list")}>Email addresses</Label>
+                  <Textarea
+                    id={fid("sender-list")}
+                    rows={4}
+                    className="font-mono text-sm"
+                    placeholder={"ana@example.com\nbruno@example.com"}
+                    aria-invalid={Boolean(errors.sender_list)}
+                    value={draft.senderText}
+                    onChange={(e) => set("senderText", e.target.value)}
+                  />
+                  {errors.sender_list ? (
+                    <FieldError message={errors.sender_list} />
+                  ) : (
+                    <p className="text-xs text-muted-foreground">One per line, up to 500.</p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          )}
           <SwitchRow
             id={fid("allow-automated")}
             label="Automated accounts"
@@ -408,13 +411,15 @@ export function AgentChannelSettings({
             checked={draft.allow_automated}
             onChange={(v) => set("allow_automated", v)}
           />
-          <SwitchRow
-            id={fid("allow-external")}
-            label="Slack Connect channels"
-            description="Let people from other organizations in shared channels wake it."
-            checked={draft.allow_external}
-            onChange={(v) => set("allow_external", v)}
-          />
+          {connection.provider === "custom" ? null : (
+            <SwitchRow
+              id={fid("allow-external")}
+              label="Slack Connect channels"
+              description="Let people from other organizations in shared channels wake it."
+              checked={draft.allow_external}
+              onChange={(v) => set("allow_external", v)}
+            />
+          )}
         </Group>
 
         <Group title="Where it may send" description="Checked before every message it sends, ahead of approvals.">

@@ -697,6 +697,10 @@ fn provider_refusal(run: &RunChannelContext, error: ProviderCallError) -> SendOu
             RATE_LIMITED,
             format!("{provider} asked to slow down: try again in {retry_after_secs} seconds."),
         ),
+        ProviderCallError::TokenRefused if !run.connection.provider.is_managed() => refused(
+            CONNECTION_UNUSABLE,
+            format!("{provider} refused {}'s call, so it wasn't made.", run.connection.label),
+        ),
         ProviderCallError::TokenRefused => refused(
             CONNECTION_UNUSABLE,
             format!(
@@ -979,9 +983,11 @@ async fn make(state: &AppState, send: &ChannelSendRequest) -> Result<SendOutcome
         } => {
             let provider = state.channel_providers.provider(run.connection.provider);
             let http = state.outbound.as_ref();
+            let send_id = send.call_id.to_string();
             let reference = MessageRef {
                 conversation_external_id: &conversation.external_id,
                 external_id: &message.external_id,
+                send_id: &send_id,
             };
             let now = state.clock.now();
             match action {

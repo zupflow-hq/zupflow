@@ -773,6 +773,7 @@ async fn installs_one_live_connection_per_app(stores: &Stores<'_>, prepare: &Pre
             ws,
             &ConnectionFilter {
                 agent_id: Some(t.agent),
+                provider: None,
                 matches_nothing: false,
             },
             None,
@@ -5125,6 +5126,7 @@ async fn registers_custom_connections_and_hears_them_once(stores: &Stores<'_>, p
             ws,
             &ConnectionFilter {
                 agent_id: Some(t.agent),
+                provider: None,
                 matches_nothing: false,
             },
             None,
@@ -5133,6 +5135,25 @@ async fn registers_custom_connections_and_hears_them_once(stores: &Stores<'_>, p
         .await
         .unwrap();
     assert_eq!(listed.items, vec![connection.clone()]);
+    let by_provider = |provider| async move {
+        stores
+            .channels
+            .list_connections(
+                org,
+                ws,
+                &ConnectionFilter {
+                    provider: Some(provider),
+                    ..ConnectionFilter::default()
+                },
+                None,
+                100,
+            )
+            .await
+            .unwrap()
+            .items
+    };
+    assert_eq!(by_provider(ChannelProviderKind::Custom).await, vec![connection.clone()]);
+    assert!(by_provider(ChannelProviderKind::Slack).await.is_empty());
 
     // One live custom connection per agent and team.
     assert_eq!(

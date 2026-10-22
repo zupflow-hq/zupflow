@@ -6398,6 +6398,14 @@ export function contractSuite(target: Target) {
         expect(await answer(key.channelConnections.sendEvent(ws, slack.id, created("m-2")))).toBe(
           "409 not_custom_connection",
         );
+        // A malformed event is refused for what it is, wherever it's sent.
+        expect(
+          await answer(
+            key.channelConnections.sendEvent(ws, slack.id, {
+              type: "message.created",
+            } as unknown as ChannelConnectionEvent),
+          ),
+        ).toBe("400 validation_failed");
         // Through another workspace of the organization, or with a key of another environment or organization.
         const qa = fx.workspaces.qaPlayground.id;
         const outsiderKey = await keyFor("sandbox", fx.otherOrganization, as("outsider"));
@@ -6438,6 +6446,105 @@ export function contractSuite(target: Target) {
         expect(await answer(key.channelConnections.sendEvent(ws, connection.id, created("m-7")))).toBe("404 not_found");
       });
 
+      it("keeps each chat's conversations and messages apart, across workspaces and organizations", async () => {
+        // Four chats that name their conversations and messages alike: two here (two agents' connections), one in
+        // a sibling workspace, one in another organization.
+        const here = sandbox();
+        const sibling = fx.workspaces.qaPlayground.id;
+        const outsider = as("outsider");
+        const harbor = must(
+          (await outsider.workspaces.list(fx.otherOrganization, { environment: "sandbox", limit: 100 })).items[0],
+          "larkspur sandbox",
+        );
+        const theirs = await outsider.agents.create(harbor.id, {
+          name: "Chat helper",
+          description: "",
+          instructions: "",
+        });
+        const first = { ws: here, key: await keyFor("sandbox"), made: await register(here, (await agentIn(here)).id) };
+        const second = {
+          ws: sibling,
+          key: await keyFor("sandbox"),
+          made: await register(sibling, (await agentIn(sibling)).id),
+        };
+        const third = {
+          ws: harbor.id,
+          key: await keyFor("sandbox", fx.otherOrganization, outsider),
+          made: await register(harbor.id, theirs.id, outsider),
+        };
+        const neighbour = {
+          ws: here,
+          key: first.key,
+          made: await register(here, (await agentIn(here, "Chat neighbour")).id),
+        };
+        const chats = [first, second, third, neighbour];
+        const readerOf = (ws: WorkspaceId) => (ws === harbor.id ? outsider : owner);
+        const said = (text: string) =>
+          created("m-1", { message: { id: "m-1", text, sent_at: new Date().toISOString() } });
+        for (const [i, chat] of chats.entries()) {
+          // Each chat's first sending of the same IDs is its own, never a duplicate of another's.
+          expect(
+            await chat.key.channelConnections.sendEvent(chat.ws, chat.made.connection.id, said(`chat ${i}`)),
+          ).toEqual({ recorded: true, duplicate: false });
+        }
+        // An edit and a deletion in one chat change only its own message.
+        await neighbour.key.channelConnections.sendEvent(here, neighbour.made.connection.id, {
+          type: "message.edited",
+          event_id: "ev-edit",
+          conversation: { id: "general" },
+          message: { id: "m-1", text: "chat 3, edited" },
+        });
+        await second.key.channelConnections.sendEvent(sibling, second.made.connection.id, {
+          type: "message.deleted",
+          event_id: "ev-delete",
+          conversation: { id: "general" },
+          message: { id: "m-1" },
+        });
+        const kept = await Promise.all(
+          chats.map(async (chat) => {
+            const reader = readerOf(chat.ws);
+            const conversations = (await reader.channelConnections.conversations(chat.ws, chat.made.connection.id))
+              .items;
+            const conversation = must(conversations[0], "the chat's conversation");
+            const messages = (
+              await reader.channelConnections.messages(chat.ws, chat.made.connection.id, conversation.id)
+            ).items;
+            return {
+              conversations: conversations.map((c) => [c.connection_id, c.external_id]),
+              messages: messages.map((m) => [m.connection_id, m.text, m.edited_at !== null, m.deleted_at !== null]),
+            };
+          }),
+        );
+        expect(kept).toEqual([
+          {
+            conversations: [[first.made.connection.id, "general"]],
+            messages: [[first.made.connection.id, "chat 0", false, false]],
+          },
+          {
+            conversations: [[second.made.connection.id, "general"]],
+            // A deleted message reads empty.
+            messages: [[second.made.connection.id, "", false, true]],
+          },
+          {
+            conversations: [[third.made.connection.id, "general"]],
+            messages: [[third.made.connection.id, "chat 2", false, false]],
+          },
+          {
+            conversations: [[neighbour.made.connection.id, "general"]],
+            messages: [[neighbour.made.connection.id, "chat 3", true, false]],
+          },
+        ]);
+        // Lists by provider.
+        expect((await owner.channelConnections.list(here, { provider: "custom" })).items.map((c) => c.id)).toEqual([
+          neighbour.made.connection.id,
+          first.made.connection.id,
+        ]);
+        expect(
+          (await owner.channelConnections.list(here, { provider: "slack" })).items.every((c) => c.provider === "slack"),
+        ).toBe(true);
+        expect((await owner.channelConnections.list(here, { provider: "nope" })).items).toEqual([]);
+      });
+
       it("offers a custom chat's tools at the organization's levels", async () => {
         const levels = await owner.channelSettings.toolLevels(fx.organization);
         expect(levels.filter((l) => l.provider === "custom").map((l) => l.tool)).toEqual(CHANNEL_TOOL_NAMES);
@@ -6469,6 +6576,16 @@ export function contractSuite(target: Target) {
           tools: ["reply", "read_thread"],
         });
         expect(put.tools).toEqual(["reply", "read_thread"]);
+        // Its chat gives no emails, so no sender list.
+        expect(
+          await answer(
+            owner.agentChannels.put(ws, agent.id, connection.id, {
+              ...settingsOf(agent_channel),
+              senders: "listed",
+              sender_list: ["ana@northwind.example"],
+            }),
+          ),
+        ).toBe("422 senders_not_supported");
       });
     });
 

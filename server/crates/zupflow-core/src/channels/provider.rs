@@ -342,6 +342,10 @@ pub trait ChannelProvider: Send + Sync {
 pub struct MessageRef<'a> {
     pub conversation_external_id: &'a str,
     pub external_id: &'a str,
+    /// The change's own ID (the call's that asks for it), the same on every
+    /// attempt of that change and no other: what a provider that dedupes
+    /// changes keys them by.
+    pub send_id: &'a str,
 }
 
 #[cfg(test)]

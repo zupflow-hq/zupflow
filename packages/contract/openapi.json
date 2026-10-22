@@ -17796,6 +17796,15 @@
               "description": "Only this agent's connections. A malformed or unknown ID matches nothing.",
               "$ref": "#/components/schemas/AgentId"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "description": "Only this provider's connections. An unknown provider matches nothing.",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -18429,7 +18438,7 @@
     "/v1/workspaces/{ws}/channel-connections/{channel_connection}/events": {
       "post": {
         "operationId": "receiveChannelConnectionEvent",
-        "summary": "What your chat sends a `custom` connection: a message created, edited or deleted. Answers `202`; a new message the agent should answer starts or joins its run in the thread's session. A message is recorded once per conversation and message ID (`duplicate: true` after). API keys only (`403 api_key_required` for the Console); a connection of another provider is `409 not_custom_connection`, a disconnected one `409 channel_connection_disconnected`",
+        "summary": "What your chat sends a `custom` connection: a message created, edited or deleted. Answers `202`; a new message the agent should answer starts or joins its run in the thread's session. A message is recorded once per conversation and message ID (`duplicate: true` after). API keys only (`403 api_key_required` for the Console); after the body is checked (`400`), a connection of another provider is `409 not_custom_connection`, a disconnected one `409 channel_connection_disconnected`. A body over 64 KiB is `413`",
         "security": [
           {
             "apiKey": []

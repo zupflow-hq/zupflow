@@ -1455,6 +1455,7 @@ async fn the_provider_edits_reacts_deletes_opens_dms_and_shows_work() {
     let message = MessageRef {
         conversation_external_id: "C0GENERAL",
         external_id: &posted,
+        send_id: "call_1",
     };
     provider.edit(&slack, &token, &message, "Done.").await.expect("edited");
     assert_eq!(slack.calls_to("chat.update")[0].form["ts"], posted);

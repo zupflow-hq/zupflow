@@ -168,8 +168,8 @@ function ChannelsPage() {
 
 /**
  * Chats of the customer's own product, each registered for one agent
- * through the API: shown once there is one. Connections are listed a page
- * at a time; Slack's are under their teams above.
+ * through the API: shown once there is one, listed by the server a page at a
+ * time. Slack's are under their teams above.
  */
 function CustomChats({
   org,
@@ -181,9 +181,8 @@ function CustomChats({
   agents: Agent[] | undefined;
 }) {
   const navigate = useNavigate();
-  const connections = useChannelConnections(workspace.id);
-  const rows: ChannelConnection[] =
-    connections.data?.pages.flatMap((page) => page.items).filter((c) => c.provider === "custom") ?? [];
+  const connections = useChannelConnections(workspace.id, { provider: "custom" });
+  const rows: ChannelConnection[] = connections.data?.pages.flatMap((page) => page.items) ?? [];
   if (connections.isError) {
     return (
       <QueryError
@@ -194,7 +193,17 @@ function CustomChats({
       />
     );
   }
-  if (rows.length === 0 && !connections.hasNextPage) return null;
+  if (connections.isPending) {
+    return (
+      <section className="mt-8" aria-busy>
+        <Skeleton className="mb-3 h-4 w-32" />
+        <Panel>
+          <RowsSkeleton rows={2} columns={[40, 18, 16]} />
+        </Panel>
+      </section>
+    );
+  }
+  if (rows.length === 0) return null;
   const agentName = (id: string | null) => agents?.find((a) => a.id === id)?.name;
   return (
     <section className="mt-8">
@@ -252,7 +261,7 @@ function CustomChats({
               disabled={connections.isFetchingNextPage}
             >
               {connections.isFetchingNextPage ? <Spinner /> : null}
-              Show more connections
+              Show more custom chats
             </Button>
           </div>
         ) : null}

@@ -462,6 +462,13 @@ function checkAgentChannel(
     );
   }
   const senders = input.sender_list.map((email) => email.trim());
+  if (input.senders === "listed" && connection.provider === "custom") {
+    refuse(
+      "senders_not_supported",
+      `${CHANNEL_PROVIDER_NAMES.custom} doesn't tell Zupflow people's emails, so a sender list can't match anyone. Choose anyone.`,
+      "senders",
+    );
+  }
   if (input.senders === "listed" && senders.length === 0) {
     refuse("sender_list_required", "Add the email addresses of the people who may talk to the agent.", "sender_list");
   }
@@ -1426,10 +1433,16 @@ export function createChannelHandlers(
         const access = workspaceAccess(request, param(params, "ws"));
         const url = new URL(request.url);
         const agentId = url.searchParams.get("agent_id");
+        const provider = url.searchParams.get("provider");
         const { cursor, limit } = page(url);
         const d = db();
         const rows = d.channel_connections
-          .filter((c) => inWorkspace(c, access.workspace) && (!agentId || agentOf(d, c) === agentId))
+          .filter(
+            (c) =>
+              inWorkspace(c, access.workspace) &&
+              (!agentId || agentOf(d, c) === agentId) &&
+              (!provider || c.provider === provider),
+          )
           .sort(newestFirst);
         const { page: items, meta } = paginate(rows, cursor, limit);
         return ok(items.map(toChannelConnection), { meta });
@@ -1537,6 +1550,8 @@ export function createChannelHandlers(
           );
         }
         const connection = findConnection(access, params);
+        // The body before the connection's state: a malformed event is 400 wherever it's sent.
+        const event = await body(request, ChannelConnectionEvent);
         if (connection.provider !== "custom") {
           throw new ApiFailure(
             409,
@@ -1551,7 +1566,6 @@ export function createChannelHandlers(
             "This connection is disconnected. Register the custom chat again first.",
           );
         }
-        const event = await body(request, ChannelConnectionEvent);
         const d = db();
         const at = now();
         connection.last_event_at = at;

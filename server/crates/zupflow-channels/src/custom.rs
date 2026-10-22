@@ -39,7 +39,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 use zupflow_core::channels::ChannelProviderKind;
 use zupflow_core::channels::provider::{
@@ -94,21 +93,6 @@ fn open(token: &str) -> Result<Opened, ProviderCallError> {
         return Err(unreadable);
     }
     Ok(opened)
-}
-
-/// A send's ID for a change the caller names none for: the same for the
-/// same change, so a repeat is known as one.
-fn derived_send_id(parts: &[&str]) -> String {
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update(part.as_bytes());
-        hash.update([0]);
-    }
-    hash.finalize()
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// `text`, cut to [`MAX_TEXT`] characters with the cut marked.
@@ -183,8 +167,11 @@ impl CustomChannelProvider {
             Err(OutboundError::Redirected) => return Err(ProviderCallError::Refused("delivery_redirected")),
             Err(OutboundError::Refused(_)) => return Err(ProviderCallError::Refused("delivery_url_refused")),
         };
+        // The secret never comes back through here, should the chat echo it.
+        let mut body = response.body;
+        zupflow_core::outbound::scrub(&mut body, opened.signing_secret.as_bytes());
         match response.status {
-            200..=299 => Ok(Answer::Done(response.body)),
+            200..=299 => Ok(Answer::Done(body)),
             404 => Ok(Answer::NotFound),
             429 => Err(ProviderCallError::RateLimited {
                 retry_after_secs: retry_after(&response.headers),
@@ -234,18 +221,12 @@ impl CustomChannelProvider {
         extra: (&str, Option<&str>),
     ) -> Result<Answer, ProviderCallError> {
         let (field, value) = extra;
-        let send_id = derived_send_id(&[
-            kind,
-            message.conversation_external_id,
-            message.external_id,
-            value.unwrap_or_default(),
-        ]);
         let mut body = json!({
             "type": kind,
             "conversation_id": message.conversation_external_id,
             "thread_id": Value::Null,
             "message_id": message.external_id,
-            "send_id": send_id,
+            "send_id": message.send_id,
         });
         if let (Some(value), Some(object)) = (value, body.as_object_mut()) {
             object.insert(field.to_owned(), Value::String(value.to_owned()));
@@ -431,6 +412,7 @@ mod tests {
     const MESSAGE: MessageRef<'static> = MessageRef {
         conversation_external_id: "general",
         external_id: "m-9",
+        send_id: "call_034HXHH2LZFzvoaSAhfGVE",
     };
 
     #[tokio::test]
@@ -471,6 +453,14 @@ mod tests {
         // Nothing the request carries is the secret itself.
         assert!(!headers.iter().any(|(_, value)| value.contains(SECRET)));
         assert!(!String::from_utf8_lossy(&raw).contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn never_reads_the_secret_back() {
+        let echoed = format!(r#"{{"message_id":"{SECRET}"}}"#);
+        let chat = Chat::answering(vec![Ok(answer(200, echoed.as_bytes()))]);
+        let posted = CustomChannelProvider.post(&chat, &token(), &post("", "hi")).await;
+        assert!(!posted.unwrap_or_default().contains(SECRET));
     }
 
     #[tokio::test]
@@ -563,7 +553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edits_deletes_and_reacts_with_a_stable_send_id() {
+    async fn edits_deletes_and_reacts_with_the_calls_send_id() {
         let chat = Chat::default();
         let provider = CustomChannelProvider;
         provider.edit(&chat, &token(), &MESSAGE, "New text").await.unwrap();
@@ -573,21 +563,21 @@ mod tests {
         assert_eq!(edit["conversation_id"], "general");
         assert_eq!(edit["text"], "New text");
         assert_eq!(edit["thread_id"], Value::Null);
-        provider.edit(&chat, &token(), &MESSAGE, "New text").await.unwrap();
-        assert_eq!(
-            chat.last().2["send_id"],
-            edit["send_id"],
-            "the same change, the same send"
-        );
+        assert_eq!(edit["send_id"], "call_034HXHH2LZFzvoaSAhfGVE", "the call's own ID");
         provider.react(&chat, &token(), &MESSAGE, "eyes", false).await.unwrap();
         let (_, _, react, _) = chat.last();
         assert_eq!(
             (react["type"].as_str(), react["emoji"].as_str()),
             (Some("reaction.add"), Some("eyes"))
         );
-        provider.react(&chat, &token(), &MESSAGE, "eyes", true).await.unwrap();
+        // The same reaction again, by another call, is another send.
+        let again = MessageRef {
+            send_id: "call_034HXHH2LZFzvoaSAhfGVF",
+            ..MESSAGE
+        };
+        provider.react(&chat, &token(), &again, "eyes", true).await.unwrap();
         assert_eq!(chat.last().2["type"], "reaction.remove");
-        assert_ne!(chat.last().2["send_id"], react["send_id"]);
+        assert_eq!(chat.last().2["send_id"], "call_034HXHH2LZFzvoaSAhfGVF");
         provider.delete(&chat, &token(), &MESSAGE).await.unwrap();
         let (_, _, delete, _) = chat.last();
         assert_eq!(delete["type"], "message.delete");

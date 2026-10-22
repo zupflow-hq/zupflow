@@ -1341,9 +1341,11 @@ async fn list_connections(
     let access = WorkspaceAccess::resolve(&state, caller, &headers, &ws).await?;
     let query = query(raw.as_deref())?;
     let (agent_id, bad_agent) = filter_id(&query, "agent_id", |value| AgentId::parse(value).ok());
+    let (provider, bad_provider) = filter_id(&query, "provider", ChannelProviderKind::parse);
     let filter = ConnectionFilter {
         agent_id,
-        matches_nothing: bad_agent,
+        provider,
+        matches_nothing: bad_agent || bad_provider,
     };
     let page = state
         .channels
@@ -2025,6 +2027,11 @@ async fn receive_connection_event(
         .into());
     }
     let connection = find_connection(&state, &access, &connection).await?;
+    // The body before the connection's state: a malformed event is `400` wherever it's sent.
+    let body = body.object()?;
+    let mut fields = Fields::default();
+    let event = custom_event(&body, &connection, &mut fields);
+    fields.finish()?;
     if connection.provider != ChannelProviderKind::Custom {
         return Err(ApiError::new(
             409,
@@ -2039,10 +2046,6 @@ async fn receive_connection_event(
     if connection.status == ConnectionStatus::Disconnected {
         return Err(connection_disconnected());
     }
-    let body = body.object()?;
-    let mut fields = Fields::default();
-    let event = custom_event(&body, &connection, &mut fields);
-    fields.finish()?;
     let Some(event) = event else {
         return Err(ApiError::internal().into());
     };
@@ -2462,6 +2465,18 @@ async fn checked_settings(
         .iter()
         .map(|email| email.trim().to_owned())
         .collect();
+    // A custom chat names people, never their emails: a sender list would match nobody.
+    if settings.senders == Senders::Listed && connection.provider == ChannelProviderKind::Custom {
+        return Err(field_error(
+            422,
+            "senders_not_supported",
+            "senders",
+            format!(
+                "{} doesn't tell Zupflow people's emails, so a sender list can't match anyone. Choose anyone.",
+                connection.provider.name()
+            ),
+        ));
+    }
     if settings.senders == Senders::Listed && settings.sender_list.is_empty() {
         return Err(field_error(
             422,

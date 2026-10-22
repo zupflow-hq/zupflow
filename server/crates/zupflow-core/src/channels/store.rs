@@ -216,6 +216,7 @@ pub struct AppFilter {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionFilter {
     pub agent_id: Option<AgentId>,
+    pub provider: Option<ChannelProviderKind>,
     pub matches_nothing: bool,
 }
 

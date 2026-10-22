@@ -1026,10 +1026,12 @@ mod tests {
         let own = MessageRef {
             conversation_external_id: "C1",
             external_id: &ts,
+            send_id: "call_1",
         };
         let theirs = MessageRef {
             conversation_external_id: "C1",
             external_id: &asked.ts,
+            send_id: "call_2",
         };
         provider
             .edit(&NoRequests, "xoxb-helper", &own, "hello again")
