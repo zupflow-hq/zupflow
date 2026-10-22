@@ -59,8 +59,8 @@ use zupflow_core::channels::reply::{ChannelReply, REPLY_JOB};
 use zupflow_core::channels::store::{
     AppCreation, AppFilter, ChannelEditor, ChannelError, ChannelStore, ConnectionChanges, ConnectionFilter,
     ConversationFilter, DeliveryOutcome, DispatchOutcome, LevelChange, MadeApp, MessageFilter, NewApp, NewConversation,
-    NewDelivery, NewDispatch, NewInstall, NewManager, NewMessage, NewPerson, PersonLookup, SealedVersion, SendSlot,
-    SessionTemplate, TokenReplacement,
+    NewCustomConnection, NewDelivery, NewDispatch, NewInstall, NewManager, NewMessage, NewPerson, PersonLookup,
+    SealedVersion, SendSlot, SessionTemplate, TokenReplacement,
 };
 use zupflow_core::channels::thread::{STEER_HEADER, origin_keys};
 use zupflow_core::channels::{
@@ -183,6 +183,7 @@ pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     acts_only_within_its_connection_and_sweeps_past_retention(&stores, &prepare).await;
     reserves_send_slots_a_second_apart_per_connection(&stores, &prepare).await;
     searches_direct_messages_only_where_readable(&stores, &prepare).await;
+    registers_custom_connections_and_hears_them_once(&stores, &prepare).await;
 }
 
 async fn tenant(prepare: &Prepare) -> Tenant {
@@ -2992,10 +2993,13 @@ async fn records_deliveries_once(stores: &Stores<'_>, prepare: &Prepare) {
         conversation_external_id: "C0SUPPORT".to_owned(),
         conversation_kind: ConversationKind::Channel,
         conversation_is_external: false,
+        conversation_name: None,
         author_external_id: Some(author.to_owned()),
         author_bot_id: None,
         author_team_id: Some("T0NORTH".to_owned()),
         author_is_automated: false,
+        author_handle: None,
+        author_name: None,
         external_id: ts.to_owned(),
         thread_key: ts.to_owned(),
         text: "<@U0CONFORM> hi".to_owned(),
@@ -5027,4 +5031,353 @@ async fn searches_direct_messages_only_where_readable(stores: &Stores<'_>, prepa
         .await
         .unwrap();
     assert_eq!(found.iter().map(|message| message.id).collect::<Vec<_>>(), [open.id]);
+}
+
+fn custom(agent_id: AgentId, team: &str) -> NewCustomConnection {
+    NewCustomConnection {
+        connection_id: ChannelConnectionId::generate(),
+        agent_id,
+        label: "Chat".to_owned(),
+        team: ConnectionTeam {
+            id: team.to_owned(),
+            name: Some("Northwind chat".to_owned()),
+            enterprise_id: None,
+        },
+        identity: Identity {
+            external_id: "u-helper".to_owned(),
+            handle: "helper".to_owned(),
+            bot_id: None,
+        },
+        delivery_url: "https://chat.northwind.example/zupflow".to_owned(),
+        credential: sealed(11),
+    }
+}
+
+fn custom_message(id: &str, author: &str) -> InboundEvent {
+    InboundEvent::Message(Box::new(NormalizedMessage {
+        conversation_external_id: "general".to_owned(),
+        conversation_kind: ConversationKind::Channel,
+        conversation_name: Some("general".to_owned()),
+        conversation_is_external: false,
+        author_external_id: Some(author.to_owned()),
+        author_bot_id: None,
+        author_team_id: None,
+        author_is_automated: false,
+        author_handle: Some("ana".to_owned()),
+        author_name: Some("Ana Souza".to_owned()),
+        external_id: id.to_owned(),
+        thread_key: id.to_owned(),
+        text: "is the build green?".to_owned(),
+        mentions: vec!["u-helper".to_owned()],
+        sent_at: Timestamp::from_millis(5_000),
+    }))
+}
+
+/// A custom connection is registered for an agent of the workspace, once
+/// per agent and team while it's live, connected at once with the agent's
+/// channel; it hears deliveries only through its own scope, each message
+/// once; and deleting its agent disconnects it, keeping its history.
+async fn registers_custom_connections_and_hears_them_once(stores: &Stores<'_>, prepare: &Prepare) {
+    let t = tenant(prepare).await;
+    let other = tenant(prepare).await;
+    let (org, ws) = (t.organization_id, t.sandbox);
+    let register = |workspace_id: WorkspaceId, editor: ChannelEditor, connection: NewCustomConnection| async move {
+        stores
+            .channels
+            .create_custom_connection(org, workspace_id, editor, &connection, now(), &|_| {
+                by_suite_in(workspace_id)
+            })
+            .await
+    };
+    let new = custom(t.agent, "nw-chat");
+    let (connection, channel) = register(ws, developer(&t), new.clone()).await.unwrap();
+    assert_eq!(connection.id, new.connection_id);
+    assert_eq!(connection.provider, ChannelProviderKind::Custom);
+    assert_eq!(connection.app_id, None);
+    assert_eq!(connection.agent_id, Some(t.agent));
+    assert_eq!(connection.status, ConnectionStatus::Connected);
+    assert_eq!(
+        connection.delivery_url.as_deref(),
+        Some("https://chat.northwind.example/zupflow")
+    );
+    assert_eq!(connection.team.id, "nw-chat");
+    assert_eq!(connection.identity.external_id, "u-helper");
+    assert_eq!(connection.credential_version, Some(1));
+    assert!(connection.connected_at.is_some());
+    assert_eq!(channel.agent_id, t.agent);
+    assert_eq!(channel.connection_id, connection.id);
+    assert_eq!(channel.settings, AgentChannelSettings::default());
+    assert_eq!(
+        stores
+            .channels
+            .connection_credential(org, ws, connection.id)
+            .await
+            .unwrap(),
+        Some(SealedVersion {
+            version: 1,
+            sealed: sealed(11)
+        })
+    );
+    let listed = stores
+        .channels
+        .list_connections(
+            org,
+            ws,
+            &ConnectionFilter {
+                agent_id: Some(t.agent),
+                matches_nothing: false,
+            },
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.items, vec![connection.clone()]);
+
+    // One live custom connection per agent and team.
+    assert_eq!(
+        register(ws, developer(&t), custom(t.agent, "nw-chat"))
+            .await
+            .map(|_| ()),
+        Err(ChannelError::ConnectionExists)
+    );
+    register(ws, developer(&t), custom(t.agent, "nw-chat-2")).await.unwrap();
+    register(
+        ws,
+        ChannelEditor::ApiKey(t.sandbox_key),
+        custom(t.other_agent, "nw-chat"),
+    )
+    .await
+    .unwrap();
+    // Only an editor who may, and only an agent of the workspace.
+    for (workspace_id, editor, agent, refused) in [
+        (ws, ChannelEditor::Member(t.viewer), t.agent, ChannelError::NotAllowed),
+        (
+            ws,
+            ChannelEditor::ApiKey(t.production_key),
+            t.agent,
+            ChannelError::NotAllowed,
+        ),
+        (ws, developer(&other), t.agent, ChannelError::NotAllowed),
+        (ws, developer(&t), t.sibling_agent, ChannelError::AgentNotFound),
+        (ws, developer(&t), other.agent, ChannelError::AgentNotFound),
+        (t.sibling, developer(&t), t.agent, ChannelError::AgentNotFound),
+    ] {
+        assert_eq!(
+            register(workspace_id, editor, custom(agent, "nw-chat-3"))
+                .await
+                .map(|_| ()),
+            Err(refused)
+        );
+    }
+
+    // Deliveries: through its own scope only, each message once.
+    let delivery = |id: &str, team: Option<&str>, event: InboundEvent| NewDelivery {
+        provider_event_id: id.to_owned(),
+        kind: "message".to_owned(),
+        team_id: team.map(str::to_owned),
+        event,
+    };
+    let deliver = |organization_id: OrganizationId, workspace_id: WorkspaceId, connection_id, delivery: NewDelivery| async move {
+        stores
+            .channels
+            .record_connection_delivery(organization_id, workspace_id, connection_id, &delivery, now())
+            .await
+    };
+    let first = deliver(
+        org,
+        ws,
+        connection.id,
+        delivery("ev-1", Some("nw-chat"), custom_message("m-1", "u-ana")),
+    )
+    .await;
+    let Ok(DeliveryOutcome::Message {
+        message_id, new: true, ..
+    }) = first
+    else {
+        panic!("a new message: {first:?}");
+    };
+    assert!(claim_in(stores, INBOUND_JOB, Scope::Workspace(org, ws)).await.is_some());
+    assert_eq!(
+        deliver(
+            org,
+            ws,
+            connection.id,
+            delivery("ev-2", Some("nw-chat"), custom_message("m-1", "u-ana"))
+        )
+        .await,
+        Ok(DeliveryOutcome::Message {
+            connection_id: connection.id,
+            message_id,
+            new: false
+        })
+    );
+    let context = stores
+        .channels
+        .inbound_context(org, ws, message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(context.conversation.name.as_deref(), Some("general"));
+    let author = context.message.author.expect("an author");
+    assert_eq!(
+        (author.handle.as_deref(), author.display_name.as_deref()),
+        (Some("ana"), Some("Ana Souza"))
+    );
+    assert_eq!(context.channel.map(|channel| channel.agent_id), Some(t.agent));
+    // Its own identity's message is its own.
+    let own = deliver(
+        org,
+        ws,
+        connection.id,
+        delivery("ev-3", Some("nw-chat"), custom_message("m-2", "u-helper")),
+    )
+    .await;
+    let Ok(DeliveryOutcome::Message { message_id: own, .. }) = own else {
+        panic!("its own message: {own:?}");
+    };
+    assert_eq!(
+        stores
+            .channels
+            .inbound_context(org, ws, own)
+            .await
+            .unwrap()
+            .unwrap()
+            .message
+            .direction,
+        Direction::Outbound
+    );
+    assert_eq!(
+        deliver(
+            org,
+            ws,
+            connection.id,
+            delivery(
+                "ev-4",
+                Some("nw-chat"),
+                InboundEvent::Edited(Box::new(EditedMessage {
+                    conversation_external_id: "general".to_owned(),
+                    external_id: "m-1".to_owned(),
+                    text: "is it green now?".to_owned(),
+                    edited_at: Timestamp::from_millis(6_000),
+                }))
+            )
+        )
+        .await,
+        Ok(DeliveryOutcome::Changed {
+            connection_id: connection.id,
+            message_id
+        })
+    );
+    let joined = InboundEvent::Joined(Box::new(JoinedConversation {
+        conversation_external_id: "general".to_owned(),
+        conversation_kind: ConversationKind::Channel,
+        conversation_is_external: false,
+        member_external_id: "u-helper".to_owned(),
+        joined_at: Timestamp::from_millis(7_000),
+    }));
+    assert_eq!(
+        deliver(org, ws, connection.id, delivery("ev-5", Some("nw-chat"), joined)).await,
+        Ok(DeliveryOutcome::Ignored),
+        "a connection with no app catches up on nothing"
+    );
+    assert_eq!(
+        deliver(
+            org,
+            ws,
+            connection.id,
+            delivery("ev-6", Some("elsewhere"), custom_message("m-3", "u-ana"))
+        )
+        .await,
+        Ok(DeliveryOutcome::Ignored)
+    );
+    // Through another workspace or organization, or to an app's connection: none.
+    let (_, _, slack) = installed(stores, &t, ws, t.agent).await;
+    for (organization_id, workspace_id, connection_id) in [
+        (org, t.sibling, connection.id),
+        (other.organization_id, other.sandbox, connection.id),
+        (other.organization_id, ws, connection.id),
+        (org, ws, slack),
+    ] {
+        assert_eq!(
+            deliver(
+                organization_id,
+                workspace_id,
+                connection_id,
+                delivery("ev-7", Some("nw-chat"), custom_message("m-4", "u-ana"))
+            )
+            .await,
+            Err(ChannelError::ConnectionNotFound)
+        );
+    }
+    let kept = |connection_id| async move {
+        let conversations = stores
+            .channels
+            .list_conversations(org, ws, connection_id, &ConversationFilter::default(), None, 100)
+            .await
+            .unwrap()
+            .items;
+        let mut messages = Vec::new();
+        for conversation in &conversations {
+            messages.extend(
+                stores
+                    .channels
+                    .list_messages(
+                        org,
+                        ws,
+                        connection_id,
+                        conversation.id,
+                        &MessageFilter::default(),
+                        None,
+                        100,
+                    )
+                    .await
+                    .unwrap()
+                    .items,
+            );
+        }
+        messages
+            .into_iter()
+            .map(|message| message.external_id)
+            .collect::<Vec<_>>()
+    };
+    let mut ids = kept(connection.id).await;
+    ids.sort();
+    assert_eq!(ids, ["m-1", "m-2"]);
+
+    // Its agent deleted, it's disconnected: its history stays, its credential goes.
+    stores
+        .agents
+        .delete_agent(org, ws, t.agent, &|_| by_suite_in(ws))
+        .await
+        .unwrap();
+    let after = stores
+        .channels
+        .find_connection(org, ws, connection.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.status, ConnectionStatus::Disconnected);
+    assert_eq!(
+        stores
+            .channels
+            .connection_credential(org, ws, connection.id)
+            .await
+            .unwrap(),
+        None
+    );
+    let mut ids = kept(connection.id).await;
+    ids.sort();
+    assert_eq!(ids, ["m-1", "m-2"]);
+    assert_eq!(
+        deliver(
+            org,
+            ws,
+            connection.id,
+            delivery("ev-8", Some("nw-chat"), custom_message("m-5", "u-ana"))
+        )
+        .await,
+        Ok(DeliveryOutcome::Ignored),
+        "a disconnected connection hears nothing"
+    );
 }

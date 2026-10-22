@@ -241,6 +241,23 @@ pub struct NewInstall {
     pub credential: SealedVersion,
 }
 
+/// A `custom` connection to register: one agent's, in one team of the
+/// organization's own chat, connected at once with no app. Its credential
+/// (the delivery URL and signing secret, as only the custom provider reads
+/// them) is sealed under `channel_connection_credential` for
+/// `connection_id` at [`super::FIRST_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCustomConnection {
+    pub connection_id: ChannelConnectionId,
+    pub agent_id: AgentId,
+    pub label: String,
+    pub team: ConnectionTeam,
+    pub identity: Identity,
+    /// Shown on the connection; the credential holds it too.
+    pub delivery_url: String,
+    pub credential: Sealed,
+}
+
 /// A conversation as a message names it; saved once per connection and external ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConversation {
@@ -641,6 +658,9 @@ pub enum ChannelError {
     NotAgentsApp,
     #[error("the connection is disconnected")]
     ConnectionDisconnected,
+    /// The agent already has a live `custom` connection to this team.
+    #[error("the agent already has a connection to this team")]
+    ConnectionExists,
     /// The organization denies this tool.
     #[error("the tool is denied")]
     ToolDenied(String),
@@ -1033,6 +1053,38 @@ pub trait ChannelStore: Send + Sync {
         now: Timestamp,
         audit: &Audit<'_, ChannelConnection>,
     ) -> Result<(), ChannelError>;
+
+    /// Registers a `custom` connection for an agent of the workspace
+    /// (`AgentNotFound` otherwise), in one transaction: the connection,
+    /// `connected` (announced), with a short ID from the workspace's pool,
+    /// its credential at version 1, and the agent's channel on it with the
+    /// defaults. One live `custom` connection per agent and team
+    /// (`ConnectionExists`).
+    #[allow(clippy::too_many_arguments)]
+    async fn create_custom_connection(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        editor: ChannelEditor,
+        connection: &NewCustomConnection,
+        now: Timestamp,
+        audit: &Audit<'_, ChannelConnection>,
+    ) -> Result<(ChannelConnection, AgentChannel), ChannelError>;
+
+    /// [`Self::record_delivery`] for a connection with no app (a `custom`
+    /// one, told by the organization's own backend): what the delivery says,
+    /// through that connection, in one transaction. There's no provider
+    /// event ID to keep: a message is recorded once per conversation and
+    /// external ID, so a repeat is `Message { new: false }`. A join is
+    /// `Ignored`. `ConnectionNotFound` for any other connection.
+    async fn record_connection_delivery(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        connection_id: ChannelConnectionId,
+        delivery: &NewDelivery,
+        now: Timestamp,
+    ) -> Result<DeliveryOutcome, ChannelError>;
 
     /// Records a message on a connection with its conversation and author,
     /// each saved once; a message seen before is returned as it was, with

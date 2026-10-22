@@ -17,6 +17,13 @@ workspace = true
 # fails if `zupflow-server`'s tree has it. Also refuses to build without
 # debug assertions.
 local-apps = []
+# Development only: `SafeHttpClient::with_local_receivers`, for a debug
+# `zupflow` started by someone integrating a custom chat on this machine to
+# deliver to it over plain HTTP at the loopback ports named, and to nothing
+# else that isn't public HTTPS. Off by default; only `zupflow-server`'s own
+# opt-in `local-receivers` feature turns it on, and CI fails if any default
+# tree has it. Refuses to build without debug assertions.
+local-receivers = []
 
 [dependencies]
 async-trait.workspace = true

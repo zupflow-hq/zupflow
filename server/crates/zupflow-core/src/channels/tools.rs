@@ -53,10 +53,15 @@ pub const MAX_FOUND: u32 = 20;
 pub const MAX_POST: usize = 12_000;
 
 /// The channel tools the provider can do now: every one but
-/// `get_attachment`, which waits for stored attachments.
+/// `get_attachment`, which waits for stored attachments; and in a custom
+/// chat not `send_direct_message` either, since Zupflow can't open a DM
+/// there.
 pub fn provider_offers(provider: ChannelProviderKind, tool: &str) -> bool {
     match provider {
         ChannelProviderKind::Slack => tool != "get_attachment" && channel_tool(tool).is_some(),
+        ChannelProviderKind::Custom => {
+            !matches!(tool, "get_attachment" | "send_direct_message") && channel_tool(tool).is_some()
+        }
     }
 }
 
@@ -369,6 +374,22 @@ mod tests {
         assert_eq!(reply.host(), ToolHost::Channel(connection().id));
         assert_eq!(reply.app_key, "slack");
         assert_eq!(reply.installation_label, "helper");
+    }
+
+    #[test]
+    fn a_custom_chat_offers_every_tool_but_attachments_and_direct_messages() {
+        let custom = OfferingConnection {
+            provider: ChannelProviderKind::Custom,
+            ..connection()
+        };
+        let granted: Vec<String> = CHANNEL_TOOLS.iter().map(|(tool, _, _)| (*tool).to_owned()).collect();
+        let tools = offered(&custom, &granted, &|_| ToolLevel::Allow);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.tool.as_str()).collect();
+        assert_eq!(names.len(), CHANNEL_TOOLS.len() - 2);
+        assert!(!names.contains(&"get_attachment") && !names.contains(&"send_direct_message"));
+        assert!(names.contains(&"reply") && names.contains(&"send_message") && names.contains(&"react"));
+        assert_eq!(tools[0].name, "custom_k7m2qd_list_conversations");
+        assert!(tools[0].description.starts_with("Custom chat, as @helper (k7m2qd)."));
     }
 
     #[test]

@@ -1787,3 +1787,266 @@ struct SessionRow {
     failure_code: Option<String>,
     authorization_attempt: i64,
 }
+
+/// Migration 0042 rebuilds `channel_connections` and `channel_tool_levels`
+/// with foreign keys off: every connection keeps what it held, with no agent
+/// or delivery URL of its own; what hangs from it (its credential,
+/// conversations, messages and agent channel) stays and still goes with it;
+/// the levels stay; the indexes are back; and the new checks hold.
+#[tokio::test]
+async fn keeps_channel_connections_and_levels_through_migration_0042() {
+    use std::str::FromStr;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    let directory = TemporaryDirectory::new();
+    let earlier = directory.0.join("migrations");
+    std::fs::create_dir(&earlier).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.as_str() < "0042" {
+            std::fs::copy(&path, earlier.join(&name)).unwrap();
+        }
+    }
+    let options = SqliteConnectOptions::from_str("sqlite:")
+        .unwrap()
+        .filename(directory.file())
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::migrate::Migrator::new(earlier.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let blob = |n: u8| {
+        let mut id = [0u8; 16];
+        id[15] = n;
+        id.to_vec()
+    };
+    for statement in [
+        "INSERT INTO organizations (id, name, slug, created_at) VALUES (?1, 'Org', 'org', 0)",
+        "INSERT INTO workspaces (id, organization_id, environment, name, slug, created_at) \
+         VALUES (?2, ?1, 'sandbox', 'W', 'w', 0)",
+        "INSERT INTO agents (id, organization_id, workspace_id, name, description, instructions, status, created_at, \
+         updated_at) VALUES (?3, ?1, ?2, 'Helper', '', '', 'active', 0, 0)",
+        "INSERT INTO channel_app_managers (id, organization_id, workspace_id, provider, method, team_id, status, \
+         token_last4, token_updated_at, credential_version, created_at, updated_at) \
+         VALUES (?4, ?1, ?2, 'slack', 'configuration_token', 'T1', 'active', 'abcd', 0, 1, 0, 0)",
+        "INSERT INTO channel_apps (id, organization_id, workspace_id, manager_id, agent_id, provider, external_app_id, \
+         client_id, inbound_ref, status, provision_job_id, created_at, updated_at) \
+         VALUES (?5, ?1, ?2, ?4, ?3, 'slack', 'A1', 'C1', 'abcdefghijklmnopqrstuvwxyz234567', 'installed', ?6, 0, 0)",
+        "INSERT INTO installation_short_ids (id, organization_id, workspace_id, short_id, created_at) \
+         VALUES (?7, ?1, ?2, 'abcdef', 0)",
+        "INSERT INTO channel_connections (id, organization_id, workspace_id, provider, app_id, short_id, label, \
+         handler, status, team_id, team_name, identity_external_id, handle, granted_scopes, credential_version, \
+         connected_at, last_event_at, created_at, updated_at, identity_bot_id) \
+         VALUES (?8, ?1, ?2, 'slack', ?5, 'abcdef', 'Support', 'mention', 'connected', 'T1', 'Team', 'U1', 'helper', \
+         '[\"chat:write\"]', 1, 10, 20, 5, 6, 'B1')",
+        "INSERT INTO channel_connection_credentials (id, organization_id, workspace_id, connection_id, version, \
+         key_id, wrapped_key, nonce, ciphertext, created_at) \
+         VALUES (?9, ?1, ?2, ?8, 1, 'k', x'00', x'000000000000000000000000', x'00', 0)",
+        "INSERT INTO channel_conversations (id, organization_id, workspace_id, connection_id, external_id, kind, name, \
+         is_external, identity_is_member, created_at, updated_at) \
+         VALUES (?10, ?1, ?2, ?8, 'C9', 'channel', 'general', 0, 1, 0, 0)",
+        "INSERT INTO channel_messages (id, organization_id, workspace_id, connection_id, conversation_id, external_id, \
+         thread_key, direction, text, mentions, sent_at, created_at, expires_at) \
+         VALUES (?11, ?1, ?2, ?8, ?10, '1.0', '1.0', 'outbound', 'hi', '[]', 0, 0, 99)",
+        "INSERT INTO agent_channels (id, organization_id, workspace_id, agent_id, connection_id, tools, \
+         approval_required, audience, audience_conversations, answers_dms, answers_mentions, thread_follow_up, \
+         agent_messages, max_agent_hops, mid_run, senders, sender_list, allow_automated, allow_external, \
+         reply_with_output, created_at, updated_at) \
+         VALUES (?12, ?1, ?2, ?3, ?8, '[]', '[]', 'origin', '[]', 1, 1, 'off', 'ignore', 3, 'steer', 'anyone', '[]', \
+         0, 0, 1, 0, 0)",
+        "INSERT INTO channel_tool_levels (id, organization_id, provider, tool, level, updated_at) \
+         VALUES (?13, ?1, 'slack', 'react', 'deny', 7)",
+    ] {
+        sqlx::query(statement)
+            .bind(blob(1))
+            .bind(blob(2))
+            .bind(blob(3))
+            .bind(blob(4))
+            .bind(blob(5))
+            .bind(blob(6))
+            .bind(blob(7))
+            .bind(blob(8))
+            .bind(blob(9))
+            .bind(blob(10))
+            .bind(blob(11))
+            .bind(blob(12))
+            .bind(blob(13))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    let before: Vec<ConnectionRow> = sqlx::query_as(CONNECTIONS).fetch_all(&pool).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let levels_before: Vec<(Vec<u8>, String, String, String, i64)> =
+        sqlx::query_as("SELECT id, provider, tool, level, updated_at FROM channel_tool_levels")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+
+    let database = Database::open(&directory.file()).await.unwrap();
+    let pool = database.pool();
+    let after: Vec<ConnectionRow> = sqlx::query_as(CONNECTIONS).fetch_all(pool).await.unwrap();
+    assert_eq!(after, before, "every connection kept as it was");
+    let added: (Option<Vec<u8>>, Option<String>) =
+        sqlx::query_as("SELECT agent_id, delivery_url FROM channel_connections")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(added, (None, None), "a Slack connection's agent is its app's");
+    let levels_after: Vec<(Vec<u8>, String, String, String, i64)> =
+        sqlx::query_as("SELECT id, provider, tool, level, updated_at FROM channel_tool_levels")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(levels_after, levels_before);
+    let violations: i64 = sqlx::query_scalar("SELECT count(*) FROM pragma_foreign_key_check")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(violations, 0);
+    let mut indexes: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_index_list('channel_connections') WHERE origin = 'c'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    indexes.sort();
+    assert_eq!(
+        indexes,
+        [
+            "channel_connections_by_workspace",
+            "channel_connections_one_live_custom",
+            "channel_connections_one_live_per_app",
+        ]
+    );
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let mut connection = pool.acquire().await.unwrap();
+        let enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(enabled, 1);
+        held.push(connection);
+    }
+    drop(held);
+
+    // A custom connection names its agent and delivery URL and has no app; a
+    // Slack one has an app and neither. One live custom connection per agent
+    // and team.
+    sqlx::query(
+        "INSERT INTO installation_short_ids (id, organization_id, workspace_id, short_id, created_at) \
+         VALUES (?, ?, ?, 'ghijkl', 0), (?, ?, ?, 'mnopqr', 0)",
+    )
+    .bind(blob(20))
+    .bind(blob(1))
+    .bind(blob(2))
+    .bind(blob(21))
+    .bind(blob(1))
+    .bind(blob(2))
+    .execute(pool)
+    .await
+    .unwrap();
+    let custom = |id: u8, short_id: &'static str, agent: Option<Vec<u8>>, url: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO channel_connections (id, organization_id, workspace_id, provider, agent_id, short_id, label, \
+             handler, status, team_id, identity_external_id, handle, granted_scopes, delivery_url, created_at, \
+             updated_at) VALUES (?, ?, ?, 'custom', ?, ?, 'Chat', 'mention', 'connected', 'nw-chat', 'u-helper', \
+             'helper', '[]', ?, 0, 0)",
+        )
+        .bind(blob(id))
+        .bind(blob(1))
+        .bind(blob(2))
+        .bind(agent)
+        .bind(short_id)
+        .bind(url)
+        .execute(pool)
+    };
+    assert!(
+        custom(22, "ghijkl", None, Some("https://chat.example/in"))
+            .await
+            .is_err()
+    );
+    assert!(custom(22, "ghijkl", Some(blob(3)), None).await.is_err());
+    custom(22, "ghijkl", Some(blob(3)), Some("https://chat.example/in"))
+        .await
+        .unwrap();
+    assert!(
+        custom(23, "mnopqr", Some(blob(3)), Some("https://chat.example/in"))
+            .await
+            .is_err(),
+        "one live custom connection per agent and team"
+    );
+    assert!(
+        sqlx::query("UPDATE channel_connections SET agent_id = ? WHERE id = ?")
+            .bind(blob(3))
+            .bind(blob(8))
+            .execute(pool)
+            .await
+            .is_err(),
+        "a Slack connection's agent is its app's"
+    );
+    assert!(
+        sqlx::query("UPDATE channel_tool_levels SET provider = 'custom' WHERE id = ?")
+            .bind(blob(13))
+            .execute(pool)
+            .await
+            .is_ok(),
+        "levels take custom"
+    );
+
+    // The rebuilt table is still its children's parent: they go with it.
+    sqlx::query("DELETE FROM channel_connections WHERE organization_id = ? AND workspace_id = ? AND id = ?")
+        .bind(blob(1))
+        .bind(blob(2))
+        .bind(blob(8))
+        .execute(pool)
+        .await
+        .unwrap();
+    for count in [
+        "SELECT count(*) FROM channel_connection_credentials",
+        "SELECT count(*) FROM channel_conversations",
+        "SELECT count(*) FROM channel_messages",
+        "SELECT count(*) FROM agent_channels",
+    ] {
+        let left: i64 = sqlx::query_scalar(count).fetch_one(pool).await.unwrap();
+        assert_eq!(left, 0, "{count}: it goes with its connection");
+    }
+}
+
+/// Every column a connection held before 0042, in order.
+const CONNECTIONS: &str = "SELECT id, organization_id, workspace_id, provider, app_id, short_id, label, handler, \
+     status, team_id, team_name, enterprise_id, identity_external_id, handle, granted_scopes, credential_version, \
+     connected_at, last_event_at, created_at, updated_at, identity_bot_id FROM channel_connections ORDER BY id";
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct ConnectionRow {
+    id: Vec<u8>,
+    organization_id: Vec<u8>,
+    workspace_id: Vec<u8>,
+    provider: String,
+    app_id: Option<Vec<u8>>,
+    short_id: String,
+    label: String,
+    handler: String,
+    status: String,
+    team_id: String,
+    team_name: Option<String>,
+    enterprise_id: Option<String>,
+    identity_external_id: String,
+    handle: String,
+    granted_scopes: String,
+    credential_version: Option<i64>,
+    connected_at: Option<i64>,
+    last_event_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+    identity_bot_id: Option<String>,
+}

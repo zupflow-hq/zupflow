@@ -27,6 +27,61 @@ impl Timestamp {
     pub fn millis(self) -> i64 {
         self.0
     }
+
+    /// An instant written as the contract's `Instant` takes it: ISO 8601 in
+    /// UTC, `YYYY-MM-DDTHH:MM:SS`, optional fractional seconds (kept to the
+    /// millisecond), and `Z`. `None` for anything else, an offset included.
+    pub fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+            let part = text.get(range)?;
+            (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| part.parse().ok())
+                .flatten()
+        };
+        if bytes.len() < 20 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+            return None;
+        }
+        if bytes.get(10) != Some(&b'T') || bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+            return None;
+        }
+        let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+        let (hour, minute, second) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
+        let rest = text.get(19..)?.strip_suffix('Z')?;
+        let milli = match rest.strip_prefix('.') {
+            None if rest.is_empty() => 0,
+            Some(fraction) if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) => {
+                let kept: String = fraction.chars().chain("00".chars()).take(3).collect();
+                kept.parse().ok()?
+            }
+            _ => return None,
+        };
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let days = days_from_civil(year, month, day);
+        Some(Self(
+            ((days * 24 + hour) * 60 + minute) * 60_000 + second * 1_000 + milli,
+        ))
+    }
+}
+
+/// A civil date (proleptic Gregorian) to days since 1970-01-01, after
+/// Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Where the time comes from. Every deployment reads the system's clock;
@@ -85,6 +140,47 @@ impl Serialize for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_contract_format_back() {
+        for millis in [
+            0,
+            1_791_203_696_789,
+            951_782_400_000,
+            1_767_225_599_999,
+            1_709_164_800_000,
+        ] {
+            let at = Timestamp::from_millis(millis);
+            assert_eq!(Timestamp::parse(&at.to_string()), Some(at));
+        }
+        assert_eq!(
+            Timestamp::parse("2026-10-05T12:34:56Z"),
+            Some(Timestamp::from_millis(1_791_203_696_000))
+        );
+        assert_eq!(
+            Timestamp::parse("2026-10-05T12:34:56.7891234Z"),
+            Some(Timestamp::from_millis(1_791_203_696_789))
+        );
+        assert_eq!(
+            Timestamp::parse("2026-10-05T12:34:56.7Z"),
+            Some(Timestamp::from_millis(1_791_203_696_700))
+        );
+        for refused in [
+            "2026-10-05T12:34:56",
+            "2026-10-05T12:34:56+00:00",
+            "2026-10-05 12:34:56Z",
+            "2026-02-30T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-10-05T24:00:00Z",
+            "2026-10-05T12:34:56.Z",
+            "2026-1-05T12:34:56Z",
+            "yesterday",
+            "",
+        ] {
+            assert_eq!(Timestamp::parse(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn writes_the_contract_format() {

@@ -479,10 +479,13 @@ fn message(event: &Map<String, Value>, shared: bool, now: Timestamp) -> Option<N
         conversation_external_id: channel.to_owned(),
         conversation_kind: kind,
         conversation_is_external: shared,
+        conversation_name: None,
         author_external_id: Some(author.to_owned()),
         author_bot_id: app.map(str::to_owned),
         author_team_id: team.map(str::to_owned),
         author_is_automated: user.is_none() || app.is_some() || subtype == Some("bot_message"),
+        author_handle: None,
+        author_name: None,
         external_id: ts.to_owned(),
         thread_key: match thread_ts {
             Some(thread) => thread.to_owned(),

@@ -27,9 +27,9 @@ use zupflow_core::channels::provider::InboundEvent;
 use zupflow_core::channels::store::{
     AppCreation, AppFilter, AppSecretsRecord, ChannelEditor, ChannelError, ChannelSession, ChannelStore,
     ConnectionChanges, ConnectionFilter, ConversationFilter, DeliveryOutcome, DispatchOutcome, InboundContext,
-    KnownPerson, LevelChange, MadeApp, MessageFilter, NewApp, NewConversation, NewDelivery, NewDispatch, NewInstall,
-    NewManager, NewMessage, NewPerson, RecordedMessage, RotationSweep, RunChannelContext, SealedVersion, SendCounts,
-    SendSlot, SessionTemplate, Swept, TokenReplacement,
+    KnownPerson, LevelChange, MadeApp, MessageFilter, NewApp, NewConversation, NewCustomConnection, NewDelivery,
+    NewDispatch, NewInstall, NewManager, NewMessage, NewPerson, RecordedMessage, RotationSweep, RunChannelContext,
+    SealedVersion, SendCounts, SendSlot, SessionTemplate, Swept, TokenReplacement,
 };
 use zupflow_core::channels::thread::origin_keys;
 use zupflow_core::channels::{
@@ -133,9 +133,10 @@ macro_rules! app_select {
 
 macro_rules! connection_select {
     () => {
-        "SELECT c.id, c.organization_id, c.workspace_id, c.provider, c.app_id, a.agent_id, c.short_id, c.label, \
-         c.handler, c.status, c.team_id, c.team_name, c.enterprise_id, c.identity_external_id, c.handle, \
-         c.identity_bot_id, c.granted_scopes, c.credential_version, c.connected_at, c.last_event_at, c.created_at, c.updated_at \
+        "SELECT c.id, c.organization_id, c.workspace_id, c.provider, c.app_id, coalesce(c.agent_id, a.agent_id) AS agent_id, \
+         c.short_id, c.label, c.handler, c.status, c.team_id, c.team_name, c.enterprise_id, c.identity_external_id, \
+         c.handle, c.identity_bot_id, c.granted_scopes, c.delivery_url, c.credential_version, c.connected_at, \
+         c.last_event_at, c.created_at, c.updated_at \
          FROM channel_connections c LEFT JOIN channel_apps a \
          ON a.organization_id = c.organization_id AND a.workspace_id = c.workspace_id AND a.id = c.app_id"
     };
@@ -336,6 +337,7 @@ fn connection_from(row: &SqliteRow) -> Result<ChannelConnection, ChannelError> {
             bot_id: row.try_get("identity_bot_id").map_err(read)?,
         },
         granted_scopes: json_list(row, "granted_scopes")?,
+        delivery_url: row.try_get("delivery_url").map_err(read)?,
         credential_version: version.map(small).transpose()?,
         connected_at: maybe_at(row, "connected_at")?,
         last_event_at: maybe_at(row, "last_event_at")?,
@@ -1166,6 +1168,44 @@ pub(crate) async fn remove_agent_apps(
     for app in &apps {
         remove_app(transaction, organization_id, workspace_id, app, now).await?;
     }
+    // Its custom connections are disconnected (announced), their history
+    // kept; their credentials and its channels on them go.
+    let rows = sqlx::query(concat!(
+        connection_select!(),
+        " WHERE c.organization_id = ? AND c.workspace_id = ? AND c.provider = 'custom' AND c.agent_id = ? \
+         AND c.status <> 'disconnected'"
+    ))
+    .bind(organization_id.uuid())
+    .bind(workspace_id.uuid())
+    .bind(agent_id.uuid())
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(failed("remove_agent_apps"))?;
+    let connections = rows.iter().map(connection_from).collect::<Result<Vec<_>, _>>()?;
+    for connection in &connections {
+        set_connection_status(
+            transaction,
+            organization_id,
+            workspace_id,
+            connection,
+            ConnectionStatus::Disconnected,
+            now,
+        )
+        .await?;
+        for statement in [
+            "DELETE FROM agent_channels WHERE organization_id = ? AND workspace_id = ? AND connection_id = ?",
+            "DELETE FROM channel_connection_credentials WHERE organization_id = ? AND workspace_id = ? \
+             AND connection_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(organization_id.uuid())
+                .bind(workspace_id.uuid())
+                .bind(connection.id.uuid())
+                .execute(&mut **transaction)
+                .await
+                .map_err(failed("remove_agent_apps"))?;
+        }
+    }
     Ok(())
 }
 
@@ -1684,6 +1724,29 @@ async fn receive(
     let Some(connection) = live_connection_of(&mut *transaction, organization_id, workspace_id, app_id).await? else {
         return Ok(DeliveryOutcome::Ignored);
     };
+    receive_on(
+        transaction,
+        organization_id,
+        workspace_id,
+        &connection,
+        Some(app_id),
+        delivery,
+        now,
+    )
+    .await
+}
+
+/// What a delivery says, through `connection`: its app's live one, or a
+/// connection with no app (`app_id` `None`), which hears no joins.
+async fn receive_on(
+    transaction: &mut SqliteConnection,
+    organization_id: OrganizationId,
+    workspace_id: WorkspaceId,
+    connection: &ChannelConnection,
+    app_id: Option<ChannelAppId>,
+    delivery: &NewDelivery,
+    now: Timestamp,
+) -> Result<DeliveryOutcome, ChannelError> {
     // Another team's event, or one naming none, is never this connection's.
     if delivery.team_id.as_deref() != Some(connection.team.id.as_str()) {
         return Ok(DeliveryOutcome::Ignored);
@@ -1704,7 +1767,7 @@ async fn receive(
                 transaction,
                 organization_id,
                 workspace_id,
-                &connection,
+                connection,
                 ConnectionStatus::ReconnectRequired,
                 now,
             )
@@ -1715,6 +1778,9 @@ async fn receive(
         InboundEvent::Joined(joined) => {
             // Only the connection's own join: it's what a provider says when
             // the agent is added to a conversation it wasn't hearing.
+            let Some(app_id) = app_id else {
+                return Ok(DeliveryOutcome::Ignored);
+            };
             if connection.status != ConnectionStatus::Connected
                 || joined.member_external_id != connection.identity.external_id
             {
@@ -1801,8 +1867,8 @@ async fn receive(
         (_, true) => None,
         (Some(external_id), false) => Some(NewPerson {
             external_id: external_id.clone(),
-            handle: None,
-            display_name: None,
+            handle: message.author_handle.clone(),
+            display_name: message.author_name.clone(),
             email: None,
             is_automated: message.author_is_automated,
             team_id: message.author_team_id.clone(),
@@ -1815,7 +1881,7 @@ async fn receive(
         conversation: NewConversation {
             external_id: message.conversation_external_id.clone(),
             kind: message.conversation_kind,
-            name: None,
+            name: message.conversation_name.clone(),
             is_external: message.conversation_is_external,
             identity_is_member: true,
         },
@@ -2871,7 +2937,7 @@ impl ChannelStore for SqliteChannelStore {
         let limit = limit_of(limit);
         let conditions = |query: &mut QueryBuilder<Sqlite>| {
             if let Some(agent_id) = filter.agent_id {
-                query.push(" AND a.agent_id = ");
+                query.push(" AND coalesce(c.agent_id, a.agent_id) = ");
                 query.push_bind(agent_id.uuid());
             }
         };
@@ -2922,6 +2988,156 @@ impl ChannelStore for SqliteChannelStore {
             .await
             .map_err(failed("find_connection"))?;
         find_connection_in(&mut connection, organization_id, workspace_id, connection_id).await
+    }
+
+    async fn create_custom_connection(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        editor: ChannelEditor,
+        connection: &NewCustomConnection,
+        now: Timestamp,
+        audit: &Audit<'_, ChannelConnection>,
+    ) -> Result<(ChannelConnection, AgentChannel), ChannelError> {
+        let mut transaction = self.immediate("create_custom_connection").await?;
+        editor_allowed(&mut transaction, organization_id, workspace_id, editor).await?;
+        if !agent_exists(&mut transaction, organization_id, workspace_id, connection.agent_id).await? {
+            return Err(ChannelError::AgentNotFound);
+        }
+        let taken = sqlx::query(
+            "SELECT 1 FROM channel_connections WHERE organization_id = ? AND workspace_id = ? \
+             AND provider = 'custom' AND agent_id = ? AND team_id = ? AND status <> 'disconnected'",
+        )
+        .bind(organization_id.uuid())
+        .bind(workspace_id.uuid())
+        .bind(connection.agent_id.uuid())
+        .bind(&connection.team.id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(failed("create_custom_connection"))?;
+        if taken.is_some() {
+            return Err(ChannelError::ConnectionExists);
+        }
+        let mut draw = crate::installations::random_short_id;
+        let short_id = crate::installations::issue_short_id(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            &mut draw,
+            now.millis(),
+        )
+        .await
+        .map_err(|_| ChannelError::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO channel_connections (id, organization_id, workspace_id, provider, app_id, agent_id, short_id, \
+             label, handler, status, team_id, team_name, enterprise_id, identity_external_id, handle, granted_scopes, \
+             delivery_url, credential_version, connected_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'custom', NULL, ?, ?, ?, 'mention', 'connected', ?, ?, NULL, ?, ?, '[]', ?, ?, ?, ?, ?)",
+        )
+        .bind(connection.connection_id.uuid())
+        .bind(organization_id.uuid())
+        .bind(workspace_id.uuid())
+        .bind(connection.agent_id.uuid())
+        .bind(short_id.as_str())
+        .bind(&connection.label)
+        .bind(&connection.team.id)
+        .bind(connection.team.name.as_deref())
+        .bind(&connection.identity.external_id)
+        .bind(&connection.identity.handle)
+        .bind(&connection.delivery_url)
+        .bind(i64::from(FIRST_VERSION))
+        .bind(now.millis())
+        .bind(now.millis())
+        .bind(now.millis())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| match &error {
+            // The unique index, under a race the read above lost.
+            sqlx::Error::Database(database) if database.is_unique_violation() => ChannelError::ConnectionExists,
+            _ => failed("create_custom_connection")(error),
+        })?;
+        insert_sealed(
+            &mut transaction,
+            INSERT_CONNECTION_CREDENTIAL,
+            organization_id,
+            workspace_id,
+            connection.connection_id.uuid(),
+            FIRST_VERSION,
+            &connection.credential,
+            now,
+        )
+        .await?;
+        write_agent_channel(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            None,
+            connection.agent_id,
+            connection.connection_id,
+            &AgentChannelSettings::default(),
+            now,
+        )
+        .await?;
+        announce(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            WebhookEventType::ChannelConnectionStatusChanged,
+            serde_json::json!({
+                "object": "channel_connection", "id": connection.connection_id, "app_id": null, "status": "connected",
+            }),
+            now,
+        )
+        .await?;
+        let created = find_connection_in(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            connection.connection_id,
+        )
+        .await?
+        .ok_or_else(|| read("a connection gone inside its own transaction"))?;
+        let channel = find_agent_channel_on(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            connection.connection_id,
+        )
+        .await?
+        .ok_or_else(|| read("an agent channel gone inside its own transaction"))?;
+        audit_in_workspace(&mut transaction, organization_id, workspace_id, &audit(&created)).await?;
+        transaction.commit().await.map_err(failed("create_custom_connection"))?;
+        Ok((created, channel))
+    }
+
+    async fn record_connection_delivery(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        connection_id: ChannelConnectionId,
+        delivery: &NewDelivery,
+        now: Timestamp,
+    ) -> Result<DeliveryOutcome, ChannelError> {
+        let mut transaction = self.immediate("record_connection_delivery").await?;
+        let connection = find_connection_in(&mut transaction, organization_id, workspace_id, connection_id)
+            .await?
+            .filter(|connection| connection.app_id.is_none())
+            .ok_or(ChannelError::ConnectionNotFound)?;
+        let outcome = receive_on(
+            &mut transaction,
+            organization_id,
+            workspace_id,
+            &connection,
+            None,
+            delivery,
+            now,
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(failed("record_connection_delivery"))?;
+        Ok(outcome)
     }
 
     async fn update_connection(

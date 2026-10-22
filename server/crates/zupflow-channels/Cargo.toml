@@ -1,6 +1,6 @@
 [package]
 name = "zupflow-channels"
-description = "Channel providers: the fake one, whose chat lives in memory and speaks Slack's wire format, for development and tests."
+description = "Channel providers: the custom one, which delivers to a chat an organization runs itself, and the fake one, whose chat lives in memory and speaks Slack's wire format, for development and tests."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,18 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The fake provider and its in-memory chat: for tests and the development-only
+# contract server. The `zupflow` binary never builds it.
+fake = []
+
 [dependencies]
 async-trait.workspace = true
 hmac.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+zeroize.workspace = true
 zupflow-core.workspace = true
 
 [dev-dependencies]

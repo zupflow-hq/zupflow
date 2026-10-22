@@ -7,6 +7,12 @@
 //! settings on its connection are its **agent channel**. A connection keeps
 //! the conversations, people and messages it has seen.
 //!
+//! A product's own chat is the other kind (`custom`, decision 0053): its
+//! connection is registered through the API for one agent, with no app and
+//! no manager, told of its messages by the product's backend, and answered
+//! at the product's own delivery URL. Only managed providers
+//! ([`ChannelProviderKind::is_managed`]) have managers and apps.
+//!
 //! - [`handling`]: [`handling::MessageHandler`], which decides which agents
 //!   answer a new message, and [`handling::MentionHandler`], the one built now.
 //! - [`provider`]: [`provider::ChannelProvider`], what a provider does with
@@ -74,9 +80,13 @@ macro_rules! named_values {
 }
 
 named_values! {
-    /// The channel providers: a registry, like model providers.
+    /// The channel providers: a registry, like model providers. `custom` is
+    /// a chat an organization's own product runs: it registers a connection
+    /// for one agent through the API, sends its messages there, and takes
+    /// the agent's at its own delivery URL.
     ChannelProviderKind {
         Slack => "slack",
+        Custom => "custom",
     }
 }
 
@@ -85,6 +95,17 @@ impl ChannelProviderKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Slack => "Slack",
+            Self::Custom => "Custom chat",
+        }
+    }
+
+    /// Whether Zupflow makes and installs this provider's apps itself: only
+    /// these are linked as teams, given apps, and named by channel Connect
+    /// sessions. A `custom` connection is registered through the API instead.
+    pub fn is_managed(self) -> bool {
+        match self {
+            Self::Slack => true,
+            Self::Custom => false,
         }
     }
 }
@@ -267,6 +288,18 @@ pub const MAX_LABEL: usize = 40;
 pub const MAX_PAGE: u32 = 100;
 pub const DEFAULT_PAGE: u32 = 25;
 
+/// A `custom` connection's signing secret: `chsec_{live|test}_` and 32
+/// random base62 characters, shown once. Every delivery to the connection's
+/// URL is signed with it, as webhooks are with theirs.
+pub fn new_connection_secret(environment: crate::environment::Environment) -> Option<zeroize::Zeroizing<String>> {
+    let label = match environment {
+        crate::environment::Environment::Production => "live",
+        crate::environment::Environment::Sandbox => "test",
+    };
+    let random = crate::api_keys::random_base62(32).ok()?;
+    Some(zeroize::Zeroizing::new(format!("chsec_{label}_{random}")))
+}
+
 /// The provider's team, learned from the first install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Team {
@@ -361,6 +394,9 @@ pub struct ChannelConnection {
     pub team: ConnectionTeam,
     pub identity: Identity,
     pub granted_scopes: Vec<String>,
+    /// `custom` only: where the agent's messages are delivered. Shown; the
+    /// signing secret that goes with it is sealed in the credential.
+    pub delivery_url: Option<String>,
     pub credential_version: Option<u32>,
     pub connected_at: Option<Timestamp>,
     pub last_event_at: Option<Timestamp>,
@@ -601,11 +637,23 @@ mod tests {
             assert_eq!(AppStatus::parse(status.as_str()), Some(*status));
         }
         assert_eq!(AppStatus::parse("any"), None);
+        assert_eq!(ChannelProviderKind::parse("custom"), Some(ChannelProviderKind::Custom));
+        assert!(ChannelProviderKind::Slack.is_managed() && !ChannelProviderKind::Custom.is_managed());
         assert!(AppStatus::Installed.is_live() && !AppStatus::Failed.is_live() && !AppStatus::Deleted.is_live());
         assert_eq!(
             serde_json::to_value(ThreadFollowUp::WhenLastAddressed).ok(),
             Some(serde_json::json!("when_last_addressed"))
         );
+    }
+
+    #[test]
+    fn makes_a_connection_secret_per_environment() {
+        use crate::environment::Environment;
+        let test = new_connection_secret(Environment::Sandbox).expect("a secret");
+        let live = new_connection_secret(Environment::Production).expect("a secret");
+        assert!(test.starts_with("chsec_test_") && test.len() == "chsec_test_".len() + 32);
+        assert!(live.starts_with("chsec_live_") && live.len() == "chsec_live_".len() + 32);
+        assert_ne!(new_connection_secret(Environment::Sandbox), Some(test));
     }
 
     #[test]

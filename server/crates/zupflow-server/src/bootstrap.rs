@@ -182,6 +182,14 @@ pub fn channel_providers(config: &Config) -> ChannelProviders {
             "Slack isn't available: it needs ZUPFLOW_PUBLIC_URL set to an https:// origin Slack can reach"
         );
     }
+    // Custom chats need nothing of the deployment: each connection's own
+    // delivery URL, through the outbound path. Always served.
+    providers = providers.with_unmanaged(Arc::new(zupflow_channels::custom::CustomChannelProvider));
+    providers.local_delivery_origins = config
+        .local_receivers
+        .iter()
+        .map(|receiver| format!("http://{receiver}"))
+        .collect();
     providers
 }
 
@@ -193,8 +201,17 @@ pub fn memory_providers(notes: Arc<dyn NoteStore>) -> MemoryProviders {
 }
 
 /// The outbound HTTP client every call to a provider, an MCP server or a
-/// webhook endpoint goes through.
-pub fn outbound() -> Result<zupflow_outbound::SafeHttpClient, BootstrapError> {
+/// webhook endpoint goes through. In a development build with
+/// `local-receivers`, `ZUPFLOW_DEV_LOCAL_RECEIVERS` adds loopback ports it
+/// also reaches over plain HTTP.
+pub fn outbound(config: &Config) -> Result<zupflow_outbound::SafeHttpClient, BootstrapError> {
+    #[cfg(feature = "local-receivers")]
+    if !config.local_receivers.is_empty() {
+        return zupflow_outbound::SafeHttpClient::with_local_receivers(&config.local_receivers)
+            .map_err(|error| BootstrapError::Outbound(error.to_string()));
+    }
+    // Only the development build reads it; the configuration refuses it elsewhere.
+    let _ = &config.local_receivers;
     zupflow_outbound::SafeHttpClient::new().map_err(|error| BootstrapError::Outbound(error.to_string()))
 }
 

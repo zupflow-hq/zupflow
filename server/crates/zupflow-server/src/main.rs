@@ -56,7 +56,7 @@ async fn main() -> ExitCode {
             }
         },
     };
-    let outbound: Arc<dyn zupflow_core::outbound::OutboundHttp> = match bootstrap::outbound() {
+    let outbound: Arc<dyn zupflow_core::outbound::OutboundHttp> = match bootstrap::outbound(&config) {
         Ok(client) => Arc::new(client),
         Err(error) => {
             tracing::error!(event = "server.outbound_failed", %error);

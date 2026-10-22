@@ -26,6 +26,15 @@
 //! loopback and one port without asking DNS, and is trusted only through the
 //! certificates given. Every other rule above still holds. The `zupflow`
 //! binary never builds one.
+//!
+//! Development only too, behind the `local-receivers` feature (off by
+//! default, turned on only by `zupflow-server`'s own opt-in feature of the
+//! same name): [`SafeHttpClient::with_local_receivers`] builds the
+//! production client that also reaches a few loopback ports named exactly,
+//! as `http://127.0.0.1:<port>` or `http://[::1]:<port>`, over plain HTTP,
+//! for a custom chat someone runs on this machine while they integrate it.
+//! No name is resolved for them; any other loopback port, private address
+//! or plain-HTTP host is refused as before.
 
 use std::error::Error as _;
 use std::net::{IpAddr, SocketAddr};
@@ -65,6 +74,8 @@ impl std::error::Error for Unresolvable {}
 // A second guard behind the feature itself: a release build with it is a mistake.
 #[cfg(all(feature = "local-apps", not(debug_assertions)))]
 compile_error!("the `local-apps` feature is for development only and is never built for release");
+#[cfg(all(feature = "local-receivers", not(debug_assertions)))]
+compile_error!("the `local-receivers` feature is for development only and is never built for release");
 
 /// Which destinations are allowed. Production allows public HTTPS only; the
 /// tests below also reach plain HTTP on loopback, which nothing else can ask for.
@@ -76,6 +87,10 @@ struct Policy {
     /// else is reached.
     #[cfg(feature = "local-apps")]
     local_apps: Option<std::sync::Arc<[(String, u16)]>>,
+    /// Development only: loopback addresses and ports reached over plain
+    /// HTTP, by literal address, besides everything production reaches.
+    #[cfg(feature = "local-receivers")]
+    local_receivers: std::sync::Arc<[SocketAddr]>,
 }
 
 impl Policy {
@@ -84,7 +99,19 @@ impl Policy {
             loopback_for_tests: false,
             #[cfg(feature = "local-apps")]
             local_apps: None,
+            #[cfg(feature = "local-receivers")]
+            local_receivers: std::sync::Arc::new([]),
         }
+    }
+
+    /// Whether the client may speak plain HTTP at all: the checks on each
+    /// URL still decide where.
+    fn plain_http(&self) -> bool {
+        #[cfg(feature = "local-receivers")]
+        if !self.local_receivers.is_empty() {
+            return true;
+        }
+        self.loopback_for_tests
     }
 
     #[cfg(test)]
@@ -172,7 +199,7 @@ impl SafeHttpClient {
         Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .https_only(!policy.loopback_for_tests)
+            .https_only(!policy.plain_http())
             .dns_resolver(CheckedResolver { policy: policy.clone() })
     }
 
@@ -220,11 +247,43 @@ impl SafeHttpClient {
         Ok(Self { client, policy })
     }
 
+    /// Development only: the production client that also reaches
+    /// `receivers`, loopback addresses with their ports, over plain HTTP
+    /// (see the module's notes). Each must be loopback, with a port.
+    #[cfg(feature = "local-receivers")]
+    pub fn with_local_receivers(receivers: &[SocketAddr]) -> Result<Self, LocalReceiverError> {
+        if receivers.is_empty() {
+            return Err(LocalReceiverError::NoReceivers);
+        }
+        if let Some(refused) = receivers
+            .iter()
+            .find(|receiver| !receiver.ip().is_loopback() || receiver.port() == 0)
+        {
+            return Err(LocalReceiverError::NotLoopback(*refused));
+        }
+        tracing::warn!(
+            event = "outbound.local_receivers",
+            receivers = ?receivers,
+            "Development only: outbound calls also reach these loopback ports over plain HTTP"
+        );
+        let policy = Policy {
+            local_receivers: receivers.into(),
+            ..Policy::production()
+        };
+        let client = Self::builder(&policy).build().map_err(|_| LocalReceiverError::Client)?;
+        Ok(Self { client, policy })
+    }
+
     /// Checks the URL before anything is resolved or sent.
     fn checked_url(&self, url: &str) -> Result<Url, OutboundError> {
         let url = Url::parse(url).map_err(|_| OutboundError::Refused(Refusal::InvalidUrl))?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(OutboundError::Refused(Refusal::InvalidUrl));
+        }
+        // Development only: a named loopback port, by its literal address.
+        #[cfg(feature = "local-receivers")]
+        if local_receiver(&self.policy.local_receivers, &url) {
+            return Ok(url);
         }
         let allowed_scheme = url.scheme() == "https" || (self.policy.loopback_for_tests && url.scheme() == "http");
         if !allowed_scheme {
@@ -292,6 +351,49 @@ impl std::fmt::Display for LocalAppError {
 
 #[cfg(feature = "local-apps")]
 impl std::error::Error for LocalAppError {}
+
+/// Whether `url` is one of `receivers`: plain HTTP to a literal loopback
+/// address and port in the list, never a name.
+#[cfg(any(feature = "local-receivers", test))]
+fn local_receiver(receivers: &[SocketAddr], url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(Ok(ip)) = url
+        .host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>())
+    else {
+        return false;
+    };
+    let Some(port) = url.port() else {
+        return false;
+    };
+    ip.is_loopback() && receivers.contains(&SocketAddr::new(ip, port))
+}
+
+/// Why a client for local receivers wasn't built.
+#[cfg(feature = "local-receivers")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalReceiverError {
+    NoReceivers,
+    /// Not a loopback address with a port.
+    NotLoopback(SocketAddr),
+    Client,
+}
+
+#[cfg(feature = "local-receivers")]
+impl std::fmt::Display for LocalReceiverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoReceivers => f.write_str("no local receivers named"),
+            Self::NotLoopback(address) => write!(f, "{address} isn't a loopback address with a port"),
+            Self::Client => f.write_str("can't build the HTTP client"),
+        }
+    }
+}
+
+#[cfg(feature = "local-receivers")]
+impl std::error::Error for LocalReceiverError {}
 
 /// A DNS name of at least two labels ending in `.example` (RFC 2606), which
 /// never resolves on the internet: lowercase letters, digits and inner hyphens.
@@ -710,6 +812,67 @@ mod tests {
         zupflow_conformance::outbound_http::refusals(&SafeHttpClient::new().unwrap()).await;
         let loopback = SafeHttpClient::with_policy(Policy::loopback_for_tests()).unwrap();
         zupflow_conformance::outbound_http::answers(&loopback).await;
+    }
+
+    #[cfg(feature = "local-receivers")]
+    #[tokio::test]
+    async fn reaches_the_named_local_receivers_and_nothing_else() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/in", post(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = SafeHttpClient::with_local_receivers(&[address]).unwrap();
+        let answered = client
+            .send(
+                request(Method::Post, &format!("http://{address}/in")),
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((answered.status, answered.body), (200, b"ok".to_vec()));
+        for (url, refusal) in [
+            (
+                format!("http://127.0.0.1:{}/in", address.port().wrapping_add(1)),
+                Refusal::NotHttps,
+            ),
+            (format!("https://{address}/in"), Refusal::NotPublic),
+            (format!("http://localhost:{}/in", address.port()), Refusal::NotHttps),
+            ("http://10.1.2.3/in".to_owned(), Refusal::NotHttps),
+        ] {
+            assert_eq!(
+                client.send(request(Method::Post, &url), Limits::default()).await,
+                Err(OutboundError::Refused(refusal)),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            SafeHttpClient::with_local_receivers(&["10.0.0.1:80".parse().unwrap()]).err(),
+            Some(LocalReceiverError::NotLoopback("10.0.0.1:80".parse().unwrap()))
+        );
+        assert_eq!(
+            SafeHttpClient::with_local_receivers(&[]).err(),
+            Some(LocalReceiverError::NoReceivers)
+        );
+    }
+
+    #[test]
+    fn a_local_receiver_is_plain_http_to_a_named_loopback_port_by_address() {
+        let receivers: [SocketAddr; 2] = ["127.0.0.1:8787".parse().unwrap(), "[::1]:8788".parse().unwrap()];
+        let receiver = |url: &str| local_receiver(&receivers, &Url::parse(url).unwrap());
+        assert!(receiver("http://127.0.0.1:8787/zupflow"));
+        assert!(receiver("http://[::1]:8788/"));
+        for refused in [
+            "http://127.0.0.1:8788/",
+            "http://127.0.0.1/",
+            "https://127.0.0.1:8787/",
+            "http://localhost:8787/",
+            "http://127.0.0.2:8787/",
+            "http://10.0.0.1:8787/",
+            "http://chat.northwind.example:8787/",
+        ] {
+            assert!(!receiver(refused), "{refused}");
+        }
+        assert!(!local_receiver(&[], &Url::parse("http://127.0.0.1:8787/").unwrap()));
     }
 
     #[test]

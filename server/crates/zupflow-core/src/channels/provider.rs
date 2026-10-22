@@ -104,6 +104,9 @@ pub struct JoinedConversation {
 pub struct NormalizedMessage {
     pub conversation_external_id: String,
     pub conversation_kind: ConversationKind,
+    /// The conversation's name, where the message says it (a custom chat's
+    /// do; Slack's don't).
+    pub conversation_name: Option<String>,
     /// Shared with another organization's team (Slack Connect).
     pub conversation_is_external: bool,
     /// The author's provider ID: its user, or, for an app posting without
@@ -117,6 +120,10 @@ pub struct NormalizedMessage {
     pub author_team_id: Option<String>,
     /// Posted by an app or an integration: any post that carries a bot ID.
     pub author_is_automated: bool,
+    /// The author's handle and name, where the message says them (a custom
+    /// chat's do; Slack's are read with [`ChannelProvider::person`]).
+    pub author_handle: Option<String>,
+    pub author_name: Option<String>,
     pub external_id: String,
     pub thread_key: String,
     pub text: String,

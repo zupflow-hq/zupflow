@@ -87,7 +87,14 @@ pub fn routes() -> Router<AppState> {
             "/v1/workspaces/{ws}/channel-apps/{app}",
             get(get_app).delete(delete_app),
         )
-        .route("/v1/workspaces/{ws}/channel-connections", get(list_connections))
+        .route(
+            "/v1/workspaces/{ws}/channel-connections",
+            get(list_connections).post(create_connection),
+        )
+        .route(
+            "/v1/workspaces/{ws}/channel-connections/{channel_connection}/events",
+            axum::routing::post(receive_connection_event),
+        )
         .route(
             "/v1/workspaces/{ws}/channel-connections/{channel_connection}",
             get(get_connection).patch(update_connection).delete(delete_connection),
@@ -219,6 +226,7 @@ struct ConnectionView {
     team: ConnectionTeam,
     identity: Identity,
     granted_scopes: Vec<String>,
+    delivery_url: Option<String>,
     connected_at: Option<Timestamp>,
     last_event_at: Option<Timestamp>,
     created_at: Timestamp,
@@ -239,6 +247,7 @@ fn connection_view(connection: ChannelConnection) -> ConnectionView {
         team: connection.team,
         identity: connection.identity,
         granted_scopes: connection.granted_scopes,
+        delivery_url: connection.delivery_url,
         connected_at: connection.connected_at,
         last_event_at: connection.last_event_at,
         created_at: connection.created_at,
@@ -537,6 +546,12 @@ fn channel_failure(error: ChannelError) -> Failure {
         )
         .into(),
         ChannelError::ConnectionDisconnected => connection_disconnected(),
+        ChannelError::ConnectionExists => ApiError::new(
+            409,
+            "channel_connection_exists",
+            "This agent already has a connection to this team of your chat. Use it, or remove it first.",
+        )
+        .into(),
         ChannelError::ToolDenied(tool) => tool_denied(&tool),
         ChannelError::ApprovalRequiredByPolicy(tool) => approval_required_by_policy(&tool),
         ChannelError::UnknownConversation => unknown_conversation(),
@@ -630,6 +645,8 @@ fn setup_hint(provider: ChannelProviderKind) -> &'static str {
         ChannelProviderKind::Slack => {
             "Ask its operator to set ZUPFLOW_PUBLIC_URL to the https:// address Slack reaches it at."
         }
+        // Every server reaches custom chats: nothing is set up for them.
+        ChannelProviderKind::Custom => "",
     }
 }
 
@@ -947,6 +964,24 @@ fn checked_provider(body: &Object, field: &str, key: &str, fields: &mut Fields) 
     provider
 }
 
+/// Only a provider whose apps Zupflow makes is linked as a team or named by
+/// a channel Connect session: a custom chat registers its connections
+/// through the API instead.
+fn managed(provider: ChannelProviderKind, field: &str) -> Result<(), Failure> {
+    if provider.is_managed() {
+        return Ok(());
+    }
+    Err(field_error(
+        422,
+        "provider_not_managed",
+        field,
+        format!(
+            "Zupflow doesn't make apps for {}: your product registers its connections through the API.",
+            provider.name()
+        ),
+    ))
+}
+
 async fn create_manager(
     State(state): State<AppState>,
     caller: Caller,
@@ -972,6 +1007,7 @@ async fn create_manager(
     let (Some(provider), Some(_), Some(tokens)) = (provider, method, tokens) else {
         return Err(ApiError::internal().into());
     };
+    managed(provider, "provider")?;
     let (organization_id, workspace_id) = (access.access.organization_id, access.workspace.id);
     let manager_id = ChannelAppManagerId::generate();
     let created_by = match &access.access.actor {
@@ -1400,8 +1436,13 @@ async fn delete_connection(
     access.access.require(MemberRole::is_developer, "disconnect channels")?;
     let connection = find_connection(&state, &access, &connection).await?;
     let (organization_id, workspace_id) = (access.access.organization_id, access.workspace.id);
-    // Its token, opened before the store forgets it, to revoke at the provider after.
-    let token = connection_token(&state, &access, &connection).await;
+    // Its token, opened before the store forgets it, to revoke at the provider
+    // after: only where Zupflow made the app it installed.
+    let token = if connection.provider.is_managed() {
+        connection_token(&state, &access, &connection).await
+    } else {
+        None
+    };
     // Nothing here could revoke it: kept, still working, for a server that can.
     if token.is_some() && !state.channel_providers.is_available(connection.provider) {
         return Err(not_revocable(connection.provider));
@@ -1479,6 +1520,566 @@ async fn connection_token(
         tracing::warn!(event = "channels.token_unopenable", %organization_id, %workspace_id, connection_id = %connection.id);
     }
     token
+}
+
+// --- Custom chats ---------------------------------------------------------------------
+
+/// The longest delivery URL a custom connection takes.
+const DELIVERY_URL_MAX: usize = 2000;
+/// The longest ID a custom chat names something by, and the longest name it gives.
+const CUSTOM_ID_MAX: usize = 100;
+const CUSTOM_NAME_MAX: usize = 300;
+/// The longest text of one message a custom chat sends, in characters.
+const CUSTOM_TEXT_MAX: usize = 40_000;
+/// The most other people one message mentions.
+const CUSTOM_MENTIONS_MAX: usize = 50;
+/// The longest event ID a custom chat sends.
+const CUSTOM_EVENT_ID_MAX: usize = 200;
+
+/// A trimmed string of 1 to `max` characters, or a field error under `key`;
+/// `None` too when absent and `required` is false.
+fn trimmed(value: Option<&Value>, key: &str, max: usize, required: bool, fields: &mut Fields) -> Option<String> {
+    match value {
+        None | Some(Value::Null) if !required => None,
+        None | Some(Value::Null) => {
+            fields.invalid(key, "Required.");
+            None
+        }
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                fields.invalid(key, "Required.");
+                None
+            } else if text.chars().count() > max {
+                fields.invalid(key, &format!("Use {max} characters or fewer."));
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        }
+        Some(_) => {
+            fields.invalid(key, "Must be a string.");
+            None
+        }
+    }
+}
+
+/// An object field, or a field error under `key`.
+fn object<'a>(body: &'a Object, key: &str, fields: &mut Fields) -> Option<&'a serde_json::Map<String, Value>> {
+    match body.0.get(key) {
+        Some(Value::Object(object)) => Some(object),
+        None => {
+            fields.invalid(key, "Required.");
+            None
+        }
+        Some(_) => {
+            fields.invalid(key, "Must be an object.");
+            None
+        }
+    }
+}
+
+/// Where a custom connection delivers: an `https://` URL with no user name,
+/// password or fragment, to a public host (checked again after DNS on every
+/// delivery), or, in a development build told to, one of the loopback
+/// origins it reaches over plain HTTP.
+fn check_delivery_url(url: &str, local_origins: &[String]) -> Result<(), Failure> {
+    let insecure = || {
+        field_error(
+            422,
+            "insecure_url",
+            "delivery_url",
+            "Deliveries go to an https:// URL, with no user name, password or fragment.".to_owned(),
+        )
+    };
+    let parsed = url::Url::parse(url).map_err(|_| insecure())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(insecure());
+    }
+    match parsed.scheme() {
+        "https" => crate::app_configurations::check_public_https(url, "delivery_url"),
+        // Development only: a receiver on this machine the server was told of.
+        "http" if local_origins.contains(&parsed.origin().ascii_serialization()) => Ok(()),
+        _ => Err(insecure()),
+    }
+}
+
+/// A custom connection's credential, sealed for `connection_id` at the first
+/// version: its delivery URL and signing secret together, as the custom
+/// provider reads them back as the connection's token.
+async fn seal_custom_credential(
+    state: &AppState,
+    scope: SealingScope,
+    connection_id: ChannelConnectionId,
+    delivery_url: &str,
+    signing_secret: &str,
+) -> Result<keys::Sealed, Failure> {
+    let token = zupflow_channels::custom::credential(delivery_url, signing_secret);
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&json!({ "token": token.as_str() })).map_err(|_| Failure(ApiError::internal()))?,
+    );
+    let SealingScope {
+        organization_id,
+        workspace_id,
+        environment,
+    } = scope;
+    let context = EncryptionContext::channel_connection_credential(
+        organization_id,
+        workspace_id,
+        environment,
+        connection_id,
+        FIRST_VERSION,
+    );
+    keys::seal(state.keys.as_ref(), &context, &plaintext)
+        .await
+        .map_err(|error| {
+            tracing::error!(event = "channels.seal_failed", %organization_id, %workspace_id, %connection_id, %error);
+            unavailable()
+        })
+}
+
+/// The contract's `CreatedChannelConnection`: the one answer with the secret.
+#[derive(Serialize)]
+struct CreatedView {
+    connection: ConnectionView,
+    agent_channel: AgentChannelView,
+    signing_secret: String,
+}
+
+async fn create_connection(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+    body: Body,
+) -> Result<Response, Failure> {
+    let access = WorkspaceAccess::resolve(&state, caller, &headers, &ws).await?;
+    access
+        .access
+        .require(MemberRole::is_developer, "register custom chats")?;
+    console_may_act(&access, "register custom chats")?;
+    let body = body.object()?;
+    let mut fields = Fields::default();
+    if body.0.get("provider").and_then(Value::as_str) != Some("custom") {
+        fields.invalid(
+            "provider",
+            "Choose custom: other providers' connections are made by installing an agent's app.",
+        );
+    }
+    let agent_id = body.string("agent_id", &mut fields).and_then(|value| {
+        let id = AgentId::parse(&value).ok();
+        if id.is_none() {
+            fields.invalid("agent_id", "Not an agent ID.");
+        }
+        id
+    });
+    let label = trimmed(body.0.get("label"), "label", MAX_LABEL, false, &mut fields);
+    let delivery_url = body.string("delivery_url", &mut fields).and_then(|url| {
+        if url.chars().count() > DELIVERY_URL_MAX {
+            fields.invalid("delivery_url", "Use 2,000 characters or fewer.");
+            None
+        } else {
+            Some(url)
+        }
+    });
+    let team = object(&body, "team", &mut fields).map(|team| {
+        (
+            trimmed(team.get("id"), "team.id", CUSTOM_ID_MAX, true, &mut fields),
+            trimmed(team.get("name"), "team.name", CUSTOM_NAME_MAX, false, &mut fields),
+        )
+    });
+    let identity = object(&body, "identity", &mut fields).map(|identity| {
+        (
+            trimmed(
+                identity.get("external_id"),
+                "identity.external_id",
+                CUSTOM_ID_MAX,
+                true,
+                &mut fields,
+            ),
+            trimmed(
+                identity.get("handle"),
+                "identity.handle",
+                CUSTOM_ID_MAX,
+                true,
+                &mut fields,
+            ),
+        )
+    });
+    fields.finish()?;
+    let (Some(agent_id), Some(delivery_url), Some((Some(team_id), team_name)), Some((Some(external_id), Some(handle)))) =
+        (agent_id, delivery_url, team, identity)
+    else {
+        return Err(ApiError::internal().into());
+    };
+    let (organization_id, workspace_id) = (access.access.organization_id, access.workspace.id);
+    // The agent is found in this workspace before anything about it is checked.
+    let agent = find_agent(&state, &access, &agent_id.to_string()).await?;
+    check_delivery_url(&delivery_url, &state.channel_providers.local_delivery_origins)?;
+    let Some(signing_secret) = zupflow_core::channels::new_connection_secret(access.workspace.environment) else {
+        return Err(unavailable());
+    };
+    let connection_id = ChannelConnectionId::generate();
+    let credential = seal_custom_credential(
+        &state,
+        SealingScope {
+            organization_id,
+            workspace_id,
+            environment: access.workspace.environment,
+        },
+        connection_id,
+        &delivery_url,
+        &signing_secret,
+    )
+    .await?;
+    let new = zupflow_core::channels::store::NewCustomConnection {
+        connection_id,
+        agent_id: agent.id,
+        label: label.unwrap_or_else(|| handle.chars().take(MAX_LABEL).collect()),
+        team: ConnectionTeam {
+            id: team_id,
+            name: team_name,
+            enterprise_id: None,
+        },
+        identity: Identity {
+            external_id,
+            handle,
+            bot_id: None,
+        },
+        delivery_url,
+        credential,
+    };
+    let (connection, channel) = state
+        .channels
+        .create_custom_connection(
+            organization_id,
+            workspace_id,
+            editor(&access.access),
+            &new,
+            Timestamp::now(),
+            &|connection: &ChannelConnection| {
+                workspace_audit(
+                    &access,
+                    AuditAction::ChannelConnectionConnected,
+                    AuditTarget::new(AuditObject::ChannelConnection(connection.id), &connection.label),
+                )
+            },
+        )
+        .await
+        .map_err(channel_failure)?;
+    tracing::info!(event = "channels.custom_connection_created", %organization_id, %workspace_id, %connection_id, agent_id = %agent.id);
+    Ok(envelope(
+        StatusCode::CREATED,
+        CreatedView {
+            connection: connection_view(connection),
+            agent_channel: agent_channel_view(channel),
+            signing_secret: signing_secret.to_string(),
+        },
+    ))
+}
+
+/// A custom chat's event, read into what the provider would have delivered.
+struct CustomEvent {
+    event_id: String,
+    kind: &'static str,
+    event: zupflow_core::channels::provider::InboundEvent,
+}
+
+/// An instant, as the contract writes them; `None` (and a field error) otherwise.
+fn instant(value: Option<&Value>, key: &str, required: bool, fields: &mut Fields) -> Option<Timestamp> {
+    match value {
+        None | Some(Value::Null) if !required => None,
+        Some(Value::String(text)) => match Timestamp::parse(text) {
+            Some(at) => Some(at),
+            None => {
+                fields.invalid(key, "An ISO 8601 instant in UTC, like 2026-10-01T12:00:00Z.");
+                None
+            }
+        },
+        _ => {
+            fields.invalid(key, "An ISO 8601 instant in UTC, like 2026-10-01T12:00:00Z.");
+            None
+        }
+    }
+}
+
+fn custom_event(body: &Object, connection: &ChannelConnection, fields: &mut Fields) -> Option<CustomEvent> {
+    use zupflow_core::channels::provider::{DeletedMessage, EditedMessage, InboundEvent, NormalizedMessage};
+    let now = Timestamp::now();
+    let kind = body.0.get("type").and_then(Value::as_str);
+    let event_id = trimmed(body.0.get("event_id"), "event_id", CUSTOM_EVENT_ID_MAX, true, fields);
+    let conversation = object(body, "conversation", fields);
+    let conversation_id =
+        conversation.and_then(|c| trimmed(c.get("id"), "conversation.id", CUSTOM_ID_MAX, true, fields));
+    let message = object(body, "message", fields);
+    let message_id = message.and_then(|m| trimmed(m.get("id"), "message.id", CUSTOM_ID_MAX, true, fields));
+    let text = |key: &str, fields: &mut Fields| -> Option<String> {
+        match message.and_then(|m| m.get("text")) {
+            Some(Value::String(text)) if text.chars().count() <= CUSTOM_TEXT_MAX => Some(text.clone()),
+            Some(Value::String(_)) => {
+                fields.invalid(key, "Use 40,000 characters or fewer.");
+                None
+            }
+            None => {
+                fields.invalid(key, "Required.");
+                None
+            }
+            Some(_) => {
+                fields.invalid(key, "Must be a string.");
+                None
+            }
+        }
+    };
+    match kind {
+        Some("message.created") => {
+            let conversation_kind = conversation.and_then(|c| match c.get("kind").and_then(Value::as_str) {
+                Some(kind) => ConversationKind::parse(kind).or_else(|| {
+                    fields.invalid("conversation.kind", "Choose channel, private_channel, dm or group_dm.");
+                    None
+                }),
+                None => {
+                    fields.invalid("conversation.kind", "Required.");
+                    None
+                }
+            });
+            let conversation_name =
+                conversation.and_then(|c| trimmed(c.get("name"), "conversation.name", CUSTOM_NAME_MAX, false, fields));
+            let thread_id =
+                message.and_then(|m| trimmed(m.get("thread_id"), "message.thread_id", CUSTOM_ID_MAX, false, fields));
+            let text = text("message.text", fields);
+            let sent_at = message.and_then(|m| instant(m.get("sent_at"), "message.sent_at", true, fields));
+            let sender = object(body, "sender", fields);
+            let sender_id = sender.and_then(|s| trimmed(s.get("id"), "sender.id", CUSTOM_ID_MAX, true, fields));
+            let sender_name = sender.and_then(|s| trimmed(s.get("name"), "sender.name", CUSTOM_NAME_MAX, true, fields));
+            let sender_handle =
+                sender.and_then(|s| trimmed(s.get("handle"), "sender.handle", CUSTOM_ID_MAX, false, fields));
+            let automated = match sender.and_then(|s| s.get("is_automated")) {
+                None => Some(false),
+                Some(Value::Bool(automated)) => Some(*automated),
+                Some(_) => {
+                    fields.invalid("sender.is_automated", "Must be true or false.");
+                    None
+                }
+            };
+            let mentions_agent = match body.0.get("mentions_agent") {
+                Some(Value::Bool(mentions)) => Some(*mentions),
+                None => {
+                    fields.invalid("mentions_agent", "Required.");
+                    None
+                }
+                Some(_) => {
+                    fields.invalid("mentions_agent", "Must be true or false.");
+                    None
+                }
+            };
+            let mentions = match body.0.get("mentions") {
+                None => Some(Vec::new()),
+                Some(Value::Array(items)) if items.len() <= CUSTOM_MENTIONS_MAX => {
+                    let ids: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| trimmed(Some(item), "mentions", CUSTOM_ID_MAX, true, fields))
+                        .collect();
+                    (ids.len() == items.len()).then_some(ids)
+                }
+                Some(Value::Array(_)) => {
+                    fields.invalid("mentions", "Name 50 people or fewer.");
+                    None
+                }
+                Some(_) => {
+                    fields.invalid("mentions", "Must be a list of IDs.");
+                    None
+                }
+            };
+            let (
+                Some(event_id),
+                Some(conversation_id),
+                Some(conversation_kind),
+                Some(message_id),
+                Some(text),
+                Some(sent_at),
+                Some(sender_id),
+                Some(sender_name),
+                Some(automated),
+                Some(mentions_agent),
+                Some(others),
+            ) = (
+                event_id,
+                conversation_id,
+                conversation_kind,
+                message_id,
+                text,
+                sent_at,
+                sender_id,
+                sender_name,
+                automated,
+                mentions_agent,
+                mentions,
+            )
+            else {
+                return None;
+            };
+            // The agent's own identity first when it's mentioned, then the
+            // others, each once.
+            let mut mentions = Vec::new();
+            if mentions_agent {
+                mentions.push(connection.identity.external_id.clone());
+            }
+            for other in others {
+                if !mentions.contains(&other) {
+                    mentions.push(other);
+                }
+            }
+            // A thread is its first message; at the top level a message starts
+            // its own, except in a DM, whose top level is one thread.
+            let thread_key = match thread_id {
+                Some(thread) => thread,
+                None if conversation_kind == ConversationKind::Dm => String::new(),
+                None => message_id.clone(),
+            };
+            Some(CustomEvent {
+                event_id,
+                kind: "message.created",
+                event: InboundEvent::Message(Box::new(NormalizedMessage {
+                    conversation_external_id: conversation_id,
+                    conversation_kind,
+                    conversation_name,
+                    conversation_is_external: false,
+                    author_external_id: Some(sender_id),
+                    author_bot_id: None,
+                    author_team_id: None,
+                    author_is_automated: automated,
+                    author_handle: sender_handle,
+                    author_name: Some(sender_name),
+                    external_id: message_id,
+                    thread_key,
+                    text,
+                    mentions,
+                    sent_at,
+                })),
+            })
+        }
+        Some("message.edited") => {
+            let text = text("message.text", fields);
+            let edited_at = message.and_then(|m| instant(m.get("edited_at"), "message.edited_at", false, fields));
+            let (Some(event_id), Some(conversation_id), Some(message_id), Some(text)) =
+                (event_id, conversation_id, message_id, text)
+            else {
+                return None;
+            };
+            Some(CustomEvent {
+                event_id,
+                kind: "message.edited",
+                event: InboundEvent::Edited(Box::new(EditedMessage {
+                    conversation_external_id: conversation_id,
+                    external_id: message_id,
+                    text,
+                    edited_at: edited_at.unwrap_or(now),
+                })),
+            })
+        }
+        Some("message.deleted") => {
+            let deleted_at = message.and_then(|m| instant(m.get("deleted_at"), "message.deleted_at", false, fields));
+            let (Some(event_id), Some(conversation_id), Some(message_id)) = (event_id, conversation_id, message_id)
+            else {
+                return None;
+            };
+            Some(CustomEvent {
+                event_id,
+                kind: "message.deleted",
+                event: InboundEvent::Deleted(Box::new(DeletedMessage {
+                    conversation_external_id: conversation_id,
+                    external_id: message_id,
+                    deleted_at: deleted_at.unwrap_or(now),
+                })),
+            })
+        }
+        _ => {
+            fields.invalid("type", "Choose message.created, message.edited or message.deleted.");
+            None
+        }
+    }
+}
+
+/// The contract's `ChannelConnectionEventResult`.
+#[derive(Serialize)]
+struct EventResult {
+    recorded: bool,
+    duplicate: bool,
+}
+
+async fn receive_connection_event(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Path((ws, connection)): Path<(String, String)>,
+    body: Body,
+) -> Result<Response, Failure> {
+    let access = WorkspaceAccess::resolve(&state, caller, &headers, &ws).await?;
+    // Your backend tells a custom connection what happened; the Console observes.
+    if matches!(access.access.actor, Actor::Member(_)) {
+        return Err(ApiError::new(
+            403,
+            "api_key_required",
+            "Your backend sends what happens in your chat, with an API key.",
+        )
+        .into());
+    }
+    let connection = find_connection(&state, &access, &connection).await?;
+    if connection.provider != ChannelProviderKind::Custom {
+        return Err(ApiError::new(
+            409,
+            "not_custom_connection",
+            format!(
+                "This connection hears {} directly. Send events only to your own chat's connections.",
+                connection.provider.name()
+            ),
+        )
+        .into());
+    }
+    if connection.status == ConnectionStatus::Disconnected {
+        return Err(connection_disconnected());
+    }
+    let body = body.object()?;
+    let mut fields = Fields::default();
+    let event = custom_event(&body, &connection, &mut fields);
+    fields.finish()?;
+    let Some(event) = event else {
+        return Err(ApiError::internal().into());
+    };
+    let (organization_id, workspace_id) = (access.access.organization_id, access.workspace.id);
+    let delivery = zupflow_core::channels::store::NewDelivery {
+        provider_event_id: event.event_id,
+        kind: event.kind.to_owned(),
+        team_id: Some(connection.team.id.clone()),
+        event: event.event,
+    };
+    let outcome = state
+        .channels
+        .record_connection_delivery(
+            organization_id,
+            workspace_id,
+            connection.id,
+            &delivery,
+            state.clock.now(),
+        )
+        .await
+        .map_err(channel_failure)?;
+    use zupflow_core::channels::store::DeliveryOutcome;
+    let (recorded, duplicate) = match outcome {
+        DeliveryOutcome::Message {
+            message_id, new: true, ..
+        } => {
+            tracing::info!(event = "channels.message_received", %organization_id, %workspace_id, connection_id = %connection.id, %message_id);
+            (true, false)
+        }
+        DeliveryOutcome::Message { new: false, .. } | DeliveryOutcome::Duplicate => (false, true),
+        DeliveryOutcome::Changed { message_id, .. } => {
+            tracing::info!(event = "channels.message_changed", %organization_id, %workspace_id, connection_id = %connection.id, %message_id);
+            (true, false)
+        }
+        DeliveryOutcome::Ignored | DeliveryOutcome::Uninstalled | DeliveryOutcome::Joined { .. } => (false, false),
+    };
+    Ok(envelope(StatusCode::ACCEPTED, EventResult { recorded, duplicate }))
 }
 
 async fn list_conversations(
@@ -2244,6 +2845,9 @@ pub(crate) async fn create_channel_session(
     let (Some(target), Some(return_url)) = (target, return_url) else {
         return Err(ApiError::internal().into());
     };
+    if let TargetInput::Manager(provider) = &target {
+        managed(*provider, "target.provider")?;
+    }
     let (target, label) = match target {
         TargetInput::Manager(provider) => (
             ConnectTarget::ChannelAppManager {

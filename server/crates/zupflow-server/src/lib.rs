@@ -57,7 +57,7 @@ pub use guard::RequestGuard;
 /// The contract's operations this server serves so far, by `operationId`. The
 /// shared contract suite skips, by name, any case that needs another one; a
 /// test holds this list equal to the routes the router actually answers.
-pub const SERVED_OPERATIONS: [&str; 135] = [
+pub const SERVED_OPERATIONS: [&str; 137] = [
     "getSignInSettings",
     "getViewer",
     "listInvitations",
@@ -180,6 +180,8 @@ pub const SERVED_OPERATIONS: [&str; 135] = [
     "getChannelApp",
     "deleteChannelApp",
     "listChannelConnections",
+    "createChannelConnection",
+    "receiveChannelConnectionEvent",
     "getChannelConnection",
     "updateChannelConnection",
     "deleteChannelConnection",

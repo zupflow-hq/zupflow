@@ -46,6 +46,11 @@ struct Entry {
 #[derive(Clone, Default)]
 pub struct ChannelProviders {
     entries: Vec<Entry>,
+    /// Development only, and empty unless the server was built for it and
+    /// told: origins on this machine (`http://127.0.0.1:<port>`) a `custom`
+    /// connection may deliver to over plain HTTP. The outbound path holds
+    /// the same list; this one lets a registration be checked against it.
+    pub local_delivery_origins: Vec<String>,
 }
 
 impl std::fmt::Debug for ChannelProviders {
@@ -75,16 +80,27 @@ impl ChannelProviders {
         self
     }
 
+    /// Adds a provider Zupflow makes no apps for (`custom`): its connections
+    /// are registered through the API, so nothing is ever provisioned there.
+    /// Replaces one of that kind.
+    #[must_use]
+    pub fn with_unmanaged(self, provider: Arc<dyn ChannelProvider>) -> Self {
+        debug_assert!(!provider.kind().is_managed());
+        self.with(Arc::new(Unreached), provider)
+    }
+
     fn entry(&self, kind: ChannelProviderKind) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.kind == kind)
     }
 
-    /// The kinds this server reaches, in [`ChannelProviderKind::ALL`]'s order.
+    /// The kinds this server reaches whose teams can be linked, in
+    /// [`ChannelProviderKind::ALL`]'s order: those Zupflow makes apps for.
+    /// A `custom` chat is never linked, so it is never listed.
     pub fn available(&self) -> Vec<ChannelProviderKind> {
         ChannelProviderKind::ALL
             .iter()
             .copied()
-            .filter(|kind| self.is_available(*kind))
+            .filter(|kind| kind.is_managed() && self.is_available(*kind))
             .collect()
     }
 

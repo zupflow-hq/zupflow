@@ -57,6 +57,13 @@ pub struct Config {
     /// available at once, each as soon as what it needs is configured
     /// ([`Config::reaches_slack`]).
     pub slack_api: zupflow_slack::SlackApi,
+    /// `ZUPFLOW_DEV_LOCAL_RECEIVERS`: development only, in a build with the
+    /// `local-receivers` feature (never a release). Comma-separated loopback
+    /// origins, `http://127.0.0.1:<port>` or `http://[::1]:<port>`, that the
+    /// outbound path also reaches over plain HTTP: a custom chat someone
+    /// runs on this machine, as its connections' delivery URL. Empty by
+    /// default; set in a build without the feature, it stops startup.
+    pub local_receivers: Vec<SocketAddr>,
 }
 
 impl Config {
@@ -127,6 +134,17 @@ pub enum ConfigError {
     UnknownModelProvider,
     #[error("ZUPFLOW_SLACK_API_URL must be an https:// URL like https://slack.com/api, with no query")]
     InvalidSlackApiUrl,
+    #[error(
+        "ZUPFLOW_DEV_LOCAL_RECEIVERS must be comma-separated loopback origins with a port, like \
+         http://127.0.0.1:8787, with no path"
+    )]
+    InvalidLocalReceivers,
+    /// Asked of a build without the development-only `local-receivers` feature.
+    #[error(
+        "ZUPFLOW_DEV_LOCAL_RECEIVERS isn't available: this build can't deliver to plain HTTP on this machine; \
+         build with `--features local-receivers` for local development, or unset it"
+    )]
+    LocalReceiversNotBuilt,
     #[error("ZUPFLOW_IDENTITY must be `local` or `oidc`")]
     UnknownIdentity,
     #[error("ZUPFLOW_IDENTITY is required: set it to `oidc`, or to `local` for one person on their own machine")]
@@ -240,6 +258,20 @@ impl Config {
             Some(value) => zupflow_slack::SlackApi::new(value.trim()).map_err(|_| ConfigError::InvalidSlackApiUrl)?,
             None => zupflow_slack::SlackApi::default(),
         };
+        let local_receivers = match set("ZUPFLOW_DEV_LOCAL_RECEIVERS")? {
+            None => Vec::new(),
+            Some(value) => {
+                let receivers = value
+                    .split(',')
+                    .map(|origin| local_receiver(origin.trim()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(ConfigError::InvalidLocalReceivers)?;
+                if !cfg!(feature = "local-receivers") {
+                    return Err(ConfigError::LocalReceiversNotBuilt);
+                }
+                receivers
+            }
+        };
         Ok(Self {
             listen,
             log,
@@ -251,6 +283,7 @@ impl Config {
             public_url,
             model_provider,
             slack_api,
+            local_receivers,
         })
     }
 
@@ -261,6 +294,26 @@ impl Config {
             Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::NotUnicode { name }),
         })
     }
+}
+
+/// A loopback origin with a port, `http://127.0.0.1:8787` or
+/// `http://[::1]:8787`, as its address: by literal address only, so no name
+/// is resolved for it.
+fn local_receiver(origin: &str) -> Option<SocketAddr> {
+    let url = url::Url::parse(origin).ok()?;
+    let plain = url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+    let ip: std::net::IpAddr = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()?;
+    (plain && ip.is_loopback()).then_some(SocketAddr::new(ip, url.port()?))
 }
 
 /// `ZUPFLOW_PUBLIC_URL` as an origin: `http` or `https`, a host, an optional
@@ -574,6 +627,44 @@ mod tests {
                 matches!(oidc_with(&vars), Err(ConfigError::InvalidSlackApiUrl)),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn delivers_to_plain_http_on_this_machine_only_in_a_development_build_that_asks() {
+        assert!(oidc_with(&[]).expect("defaults").local_receivers.is_empty());
+        for refused in [
+            "http://localhost:8787",
+            "http://10.0.0.1:8787",
+            "https://127.0.0.1:8787",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8787/in",
+            "http://user@127.0.0.1:8787",
+            "http://127.0.0.1:8787,",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    oidc_with(&[("ZUPFLOW_DEV_LOCAL_RECEIVERS", refused)]),
+                    Err(ConfigError::InvalidLocalReceivers | ConfigError::Empty { .. })
+                ),
+                "{refused}"
+            );
+        }
+        let asked = oidc_with(&[(
+            "ZUPFLOW_DEV_LOCAL_RECEIVERS",
+            "http://127.0.0.1:8787, http://[::1]:8788/",
+        )]);
+        if cfg!(feature = "local-receivers") {
+            assert_eq!(
+                asked.expect("valid").local_receivers,
+                [
+                    SocketAddr::from(([127, 0, 0, 1], 8787)),
+                    SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8788))
+                ]
+            );
+        } else {
+            assert!(matches!(asked, Err(ConfigError::LocalReceiversNotBuilt)));
         }
     }
 

@@ -38,12 +38,13 @@ use crate::memories::{SavedAgain, saved_again};
 
 /// Routes whose response shows a secret once, as the contract marks them
 /// (`x-zupflow-shows-secret-once`); a test holds the two lists equal.
-pub const SHOWS_SECRET_ONCE: [&str; 5] = [
+pub const SHOWS_SECRET_ONCE: [&str; 6] = [
     "/v1/organizations/{org}/api-keys",
     "/v1/organizations/{org}/webhooks",
     "/v1/organizations/{org}/webhooks/{hook}/roll-secret",
     "/v1/workspaces/{ws}/connect-sessions",
     "/v1/connect/sessions/{reference}/authorize",
+    "/v1/workspaces/{ws}/channel-connections",
 ];
 
 /// Routes whose answer holds what people wrote, a memory's text, which is

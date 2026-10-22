@@ -37,15 +37,16 @@ jobs:
         with:
           workspaces: server
       - run: pnpm install --frozen-lockfile
-      # The development-only `local-apps` feature (reaching a fake app on
-      # loopback) is opt-in: neither the product's tree, a plain build nor
-      # any workspace crate by default may ever turn it on.
+      # The development-only `local-apps` and `local-receivers` features
+      # (reaching a fake app, or a custom chat, on loopback) are opt-in:
+      # neither the product's tree, a plain build nor any workspace crate by
+      # default may ever turn them on.
       - name: No development-only features in the product
         working-directory: server
         run: |
           for tree in "-p zupflow-server" "" "--workspace -i zupflow-outbound"; do
-            if cargo tree $tree --locked -e features | grep -F local-apps; then
-              echo "cargo tree $tree has the development-only local-apps feature" >&2
+            if cargo tree $tree --locked -e features | grep -E 'local-apps|local-receivers'; then
+              echo "cargo tree $tree has a development-only feature (local-apps, local-receivers)" >&2
               exit 1
             fi
           done
