@@ -6378,6 +6378,17 @@ export function contractSuite(target: Target) {
             } as unknown as ChannelConnectionEvent),
           ),
         ).toBe("400 validation_failed");
+        // An optional instant is left out, never null.
+        expect(
+          await answer(
+            key.channelConnections.sendEvent(ws, connection.id, {
+              type: "message.deleted",
+              event_id: "ev-null",
+              conversation: { id: "general" },
+              message: { id: "m-2", deleted_at: null },
+            } as unknown as ChannelConnectionEvent),
+          ),
+        ).toBe("400 validation_failed");
       });
 
       it("hears only its own connections, in its own organization and workspace", async () => {
@@ -6479,13 +6490,18 @@ export function contractSuite(target: Target) {
         };
         const chats = [first, second, third, neighbour];
         const readerOf = (ws: WorkspaceId) => (ws === harbor.id ? outsider : owner);
-        const said = (text: string) =>
-          created("m-1", { message: { id: "m-1", text, sent_at: new Date().toISOString() } });
+        // The same sender ID everywhere, named differently in each chat: each reads its own.
+        const said = (i: number) =>
+          created("m-1", {
+            message: { id: "m-1", text: `chat ${i}`, sent_at: new Date().toISOString() },
+            sender: { id: "u-ana", name: `Ana ${i}`, handle: `ana${i}` },
+          });
         for (const [i, chat] of chats.entries()) {
           // Each chat's first sending of the same IDs is its own, never a duplicate of another's.
-          expect(
-            await chat.key.channelConnections.sendEvent(chat.ws, chat.made.connection.id, said(`chat ${i}`)),
-          ).toEqual({ recorded: true, duplicate: false });
+          expect(await chat.key.channelConnections.sendEvent(chat.ws, chat.made.connection.id, said(i))).toEqual({
+            recorded: true,
+            duplicate: false,
+          });
         }
         // An edit and a deletion in one chat change only its own message.
         await neighbour.key.channelConnections.sendEvent(here, neighbour.made.connection.id, {
@@ -6511,27 +6527,34 @@ export function contractSuite(target: Target) {
             ).items;
             return {
               conversations: conversations.map((c) => [c.connection_id, c.external_id]),
-              messages: messages.map((m) => [m.connection_id, m.text, m.edited_at !== null, m.deleted_at !== null]),
+              messages: messages.map((m) => [
+                m.connection_id,
+                m.text,
+                m.edited_at !== null,
+                m.deleted_at !== null,
+                m.author?.display_name,
+                m.author?.handle,
+              ]),
             };
           }),
         );
         expect(kept).toEqual([
           {
             conversations: [[first.made.connection.id, "general"]],
-            messages: [[first.made.connection.id, "chat 0", false, false]],
+            messages: [[first.made.connection.id, "chat 0", false, false, "Ana 0", "ana0"]],
           },
           {
             conversations: [[second.made.connection.id, "general"]],
             // A deleted message reads empty.
-            messages: [[second.made.connection.id, "", false, true]],
+            messages: [[second.made.connection.id, "", false, true, "Ana 1", "ana1"]],
           },
           {
             conversations: [[third.made.connection.id, "general"]],
-            messages: [[third.made.connection.id, "chat 2", false, false]],
+            messages: [[third.made.connection.id, "chat 2", false, false, "Ana 2", "ana2"]],
           },
           {
             conversations: [[neighbour.made.connection.id, "general"]],
-            messages: [[neighbour.made.connection.id, "chat 3", true, false]],
+            messages: [[neighbour.made.connection.id, "chat 3", true, false, "Ana 3", "ana3"]],
           },
         ]);
         // Lists by provider.
@@ -6586,6 +6609,15 @@ export function contractSuite(target: Target) {
             }),
           ),
         ).toBe("422 senders_not_supported");
+        // Nor tools it can't do there.
+        for (const tool of ["send_direct_message", "get_attachment"]) {
+          expect(
+            await answer(
+              owner.agentChannels.put(ws, agent.id, connection.id, { ...settingsOf(agent_channel), tools: [tool] }),
+            ),
+            tool,
+          ).toBe("422 tool_not_offered");
+        }
       });
     });
 

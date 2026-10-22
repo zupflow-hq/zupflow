@@ -39,6 +39,7 @@ import {
   type ChannelConversationKind as ConversationKind,
   CreateChannelConnectionInput,
   type CreatedChannelConnection,
+  channelToolsOf,
   type Id,
   type IdKind,
   isManagedChannelProvider,
@@ -446,6 +447,14 @@ function checkAgentChannel(
     if (!(tool in CHANNEL_TOOLS)) {
       refuse("unknown_tool", `${tool} isn't a channel tool. Use the names channel tool levels list.`, "tools");
     }
+  }
+  const unoffered = tools.find((tool) => !(channelToolsOf(connection.provider) as string[]).includes(tool));
+  if (unoffered) {
+    refuse(
+      "tool_not_offered",
+      `${CHANNEL_PROVIDER_NAMES[connection.provider]} can't do ${unoffered}. Remove it from the channel's tools.`,
+      "tools",
+    );
   }
   const outside = approval.find((t) => !tools.includes(t));
   if (outside) refuse("approval_outside_grant", `${outside} requires approval but isn't granted.`, "approval_required");

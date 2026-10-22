@@ -2,12 +2,12 @@ import {
   type AgentChannel,
   type AgentMessages,
   CHANNEL_PROVIDER_NAMES,
-  CHANNEL_TOOL_NAMES,
   CHANNEL_TOOLS,
   type ChannelAudience,
   type ChannelConnection,
   type ChannelConversationId,
   type ChannelSenders,
+  channelToolsOf,
   type MidRun,
   type Organization,
   type PutAgentChannelInput,
@@ -202,7 +202,7 @@ export function AgentChannelSettings({
             <RowsSkeleton rows={3} columns={[45, 15]} />
           ) : (
             <ul className="-mx-4 divide-y border-y sm:mx-0 sm:rounded-lg sm:border">
-              {CHANNEL_TOOL_NAMES.map((tool) => {
+              {channelToolsOf(connection.provider).map((tool) => {
                 const on = draft.tools.includes(tool);
                 const level = levelOf(tool);
                 const isBlocked = level === "deny";

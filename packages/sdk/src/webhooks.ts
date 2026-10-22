@@ -5,6 +5,7 @@
  * and fails the signature.
  */
 import {
+  ChannelDeliveryEnvelope,
   CustomChannelDelivery,
   WEBHOOK_DELIVERY_TYPES,
   type WebhookDeliveryType,
@@ -120,13 +121,29 @@ export async function verifyChannelDelivery(
   signature: string | null | undefined,
   secret: string,
   options: VerifyWebhookOptions = {},
-): Promise<CustomChannelDelivery> {
+): Promise<VerifiedChannelDelivery> {
   if (!secret) throw new TypeError("verifyChannelDelivery needs the connection's signing secret.");
   const json = await verifiedJson("verifyChannelDelivery", rawBody, signature, secret, options);
+  const envelope = ChannelDeliveryEnvelope.safeParse(json);
+  if (!envelope.success) throw new ZupflowWebhookError("invalid_payload", "The body isn't a channel delivery.");
+  if (!KNOWN_DELIVERIES.has(envelope.data.type)) return { known: false, delivery: envelope.data };
   const delivery = CustomChannelDelivery.safeParse(json);
-  if (!delivery.success) throw new ZupflowWebhookError("invalid_payload", "The body isn't a channel delivery.");
-  return delivery.data;
+  if (!delivery.success) {
+    throw new ZupflowWebhookError("invalid_payload", `The body isn't a valid ${envelope.data.type} delivery.`);
+  }
+  return { known: true, delivery: delivery.data };
 }
+
+const KNOWN_DELIVERIES: ReadonlySet<string> = new Set(CustomChannelDelivery.shape.type.options);
+
+/**
+ * A verified channel delivery. A type added after this SDK was built is
+ * genuine but only its envelope is checked: answer it with a `2xx` and
+ * ignore it, or upgrade.
+ */
+export type VerifiedChannelDelivery =
+  | { known: true; delivery: CustomChannelDelivery }
+  | { known: false; delivery: ChannelDeliveryEnvelope };
 
 /** The body as JSON, once its signature and timestamp are checked. */
 async function verifiedJson(

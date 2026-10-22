@@ -161,7 +161,13 @@ describe("verifyChannelDelivery", () => {
   const key = "chsec_test_secret";
 
   it("returns a delivery signed with the connection's secret", async () => {
-    expect(await verifyChannelDelivery(raw, expected(raw, key, t), key, { now })).toEqual(delivery);
+    expect(await verifyChannelDelivery(raw, expected(raw, key, t), key, { now })).toEqual({ known: true, delivery });
+    // A type newer than this SDK: genuine, its envelope checked, reported as unknown.
+    const newer = JSON.stringify({ ...delivery, type: "typing.start" });
+    expect(await verifyChannelDelivery(newer, expected(newer, key, t), key, { now })).toEqual({
+      known: false,
+      delivery: JSON.parse(newer),
+    });
   });
 
   it("refuses another secret, a stale timestamp and a body that isn't a delivery", async () => {
@@ -171,7 +177,7 @@ describe("verifyChannelDelivery", () => {
     expect(await outcome(verifyChannelDelivery(raw, expected(raw, key, t - 301), key, { now }))).toBe(
       "timestamp_out_of_range",
     );
-    const other = JSON.stringify({ ...delivery, type: "message.archive" });
+    const other = JSON.stringify({ ...delivery, type: "message.post", text: 7 });
     expect(await outcome(verifyChannelDelivery(other, expected(other, key, t), key, { now }))).toBe("invalid_payload");
     expect(await outcome(verifyChannelDelivery(raw, expected(raw, key, t), "", { now }))).toBe("TypeError");
   });

@@ -1807,6 +1807,9 @@ export const CustomChannelDelivery = named(
   }),
 );
 export type CustomChannelDelivery = z.infer<typeof CustomChannelDelivery>;
+/** What every channel delivery carries, whatever its type: a type may be added later, as webhook events are. */
+export const ChannelDeliveryEnvelope = z.looseObject({ type: z.string(), send_id: z.string() });
+export type ChannelDeliveryEnvelope = z.infer<typeof ChannelDeliveryEnvelope>;
 
 /** A label of 1 to 40 characters, and the handler. */
 export const UpdateChannelConnectionInput = z.object({
@@ -1990,7 +1993,8 @@ export type CreatedChannelConnection = z.infer<typeof CreatedChannelConnection>;
  * `tools` (`422 approval_outside_grant`). `senders: listed` needs a
  * `sender_list` (`422 sender_list_required`) of addresses each once
  * (`422 duplicate_sender`), and not on a `custom` connection, whose chat
- * gives no emails (`422 senders_not_supported`); `audience_conversations` must be this
+ * gives no emails (`422 senders_not_supported`), nor tools that connection
+ * can't do (`422 tool_not_offered`, see `channelToolsOf`); `audience_conversations` must be this
  * connection's (`422 unknown_conversation`).
  */
 export const PutAgentChannelInput = z.object({
@@ -2056,6 +2060,16 @@ export const CHANNEL_TOOLS = {
 } as const satisfies Record<string, { effect: ToolEffect; level: ToolLevel }>;
 export type ChannelToolName = keyof typeof CHANNEL_TOOLS;
 export const CHANNEL_TOOL_NAMES = Object.keys(CHANNEL_TOOLS) as ChannelToolName[];
+/**
+ * The channel tools an agent can be granted on a provider's connection. A
+ * custom chat can't open a DM or hand over attachments, so those two are
+ * refused there (`422 tool_not_offered`).
+ */
+export function channelToolsOf(provider: ChannelProvider): ChannelToolName[] {
+  return provider === "custom"
+    ? CHANNEL_TOOL_NAMES.filter((tool) => tool !== "get_attachment" && tool !== "send_direct_message")
+    : CHANNEL_TOOL_NAMES;
+}
 
 /**
  * The organization's level for one channel tool, in both environments.

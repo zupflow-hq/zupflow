@@ -1790,7 +1790,8 @@ struct CustomEvent {
 /// An instant, as the contract writes them; `None` (and a field error) otherwise.
 fn instant(value: Option<&Value>, key: &str, required: bool, fields: &mut Fields) -> Option<Timestamp> {
     match value {
-        None | Some(Value::Null) if !required => None,
+        // Left out, not null: as the contract's optional instants are written.
+        None if !required => None,
         Some(Value::String(text)) => match Timestamp::parse(text) {
             Some(at) => Some(at),
             None => {
@@ -1805,9 +1806,13 @@ fn instant(value: Option<&Value>, key: &str, required: bool, fields: &mut Fields
     }
 }
 
-fn custom_event(body: &Object, connection: &ChannelConnection, fields: &mut Fields) -> Option<CustomEvent> {
+fn custom_event(
+    body: &Object,
+    connection: &ChannelConnection,
+    now: Timestamp,
+    fields: &mut Fields,
+) -> Option<CustomEvent> {
     use zupflow_core::channels::provider::{DeletedMessage, EditedMessage, InboundEvent, NormalizedMessage};
-    let now = Timestamp::now();
     let kind = body.0.get("type").and_then(Value::as_str);
     let event_id = trimmed(body.0.get("event_id"), "event_id", CUSTOM_EVENT_ID_MAX, true, fields);
     let conversation = object(body, "conversation", fields);
@@ -2030,7 +2035,7 @@ async fn receive_connection_event(
     // The body before the connection's state: a malformed event is `400` wherever it's sent.
     let body = body.object()?;
     let mut fields = Fields::default();
-    let event = custom_event(&body, &connection, &mut fields);
+    let event = custom_event(&body, &connection, state.clock.now(), &mut fields);
     fields.finish()?;
     if connection.provider != ChannelProviderKind::Custom {
         return Err(ApiError::new(
@@ -2424,6 +2429,21 @@ async fn checked_settings(
             "unknown_tool",
             "tools",
             format!("{tool} isn't a channel tool. Use the names channel tool levels list."),
+        ));
+    }
+    // A custom chat can't do every tool (no DMs opened, no attachments): granting one would do nothing.
+    if let Some(tool) = settings.tools.iter().find(|tool| {
+        connection.provider == ChannelProviderKind::Custom
+            && !zupflow_core::channels::tools::provider_offers(connection.provider, tool)
+    }) {
+        return Err(field_error(
+            422,
+            "tool_not_offered",
+            "tools",
+            format!(
+                "{} can't do {tool}. Remove it from the channel's tools.",
+                connection.provider.name()
+            ),
         ));
     }
     if let Some(tool) = settings
