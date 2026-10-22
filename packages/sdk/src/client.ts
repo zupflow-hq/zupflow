@@ -21,6 +21,8 @@ import type {
   ChannelAppManager,
   ChannelAppManagerId,
   ChannelConnection,
+  ChannelConnectionEvent,
+  ChannelConnectionEventResult,
   ChannelConnectionId,
   ChannelConnectionListQuery,
   ChannelConversation,
@@ -40,8 +42,10 @@ import type {
   CreateAppInput,
   CreateChannelAppInput,
   CreateChannelAppManagerInput,
+  CreateChannelConnectionInput,
   CreateConnectSessionInput,
   CreatedApiKey,
+  CreatedChannelConnection,
   CreatedConnectSession,
   CreatedWebhookEndpoint,
   CreateGrantInput,
@@ -588,6 +592,25 @@ export function createClient(transport: Transport) {
     channelConnections: {
       list: (workspaceId: WorkspaceId, query: ChannelConnectionListQuery = {}) =>
         getPage<ChannelConnection>(`${ws(workspaceId)}/channel-connections`, { ...query }),
+      /**
+       * Register your own chat as a `custom` connection for one agent. The
+       * signing secret is in this response only: keep it to verify
+       * deliveries (`verifyChannelDelivery`).
+       */
+      create: (workspaceId: WorkspaceId, input: CreateChannelConnectionInput, options?: PostOptions) =>
+        post<CreatedChannelConnection>(`${ws(workspaceId)}/channel-connections`, input, options),
+      /** Tell a `custom` connection what happened in your chat. API keys only. */
+      sendEvent: (
+        workspaceId: WorkspaceId,
+        connectionId: ChannelConnectionId,
+        event: ChannelConnectionEvent,
+        options?: PostOptions,
+      ) =>
+        post<ChannelConnectionEventResult>(
+          `${ws(workspaceId)}/channel-connections/${enc(connectionId)}/events`,
+          event,
+          options,
+        ),
       get: (workspaceId: WorkspaceId, connectionId: ChannelConnectionId) =>
         get<ChannelConnection>(`${ws(workspaceId)}/channel-connections/${enc(connectionId)}`),
       update: (workspaceId: WorkspaceId, connectionId: ChannelConnectionId, input: UpdateChannelConnectionInput) =>

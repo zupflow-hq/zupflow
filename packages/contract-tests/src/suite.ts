@@ -15,12 +15,15 @@ import {
   type AppId,
   type AuthTemplate,
   agentChannelDefaults,
+  CHANNEL_PROVIDERS,
   CHANNEL_SETTINGS_DEFAULTS,
   CHANNEL_TOOL_NAMES,
   CHANNEL_TOOLS,
   type ChannelAppId,
   type ChannelAppManagerConnectResult,
+  type ChannelConnectionEvent,
   type CreateAgentInput,
+  type CreateChannelConnectionInput,
   type CreateConnectSessionInput,
   type CreateMemoryInput,
   type CreateMemoryTypeInput,
@@ -308,7 +311,9 @@ export function contractSuite(target: Target) {
     /** A workspace's fixture channel: its linked team, the installed app, its connection and the agent's channel. */
     const installedIn = async (workspaceId: WorkspaceId, client: ZupflowClient = owner) => {
       const connection = must(
-        (await client.channelConnections.list(workspaceId, { limit: 100 })).items.find((c) => c.status === "connected"),
+        (await client.channelConnections.list(workspaceId, { limit: 100 })).items.find(
+          (c) => c.status === "connected" && c.app_id !== null,
+        ),
         "connected channel connection",
       );
       const app = await client.channelApps.get(workspaceId, must(connection.app_id, "the connection's app"));
@@ -641,6 +646,30 @@ export function contractSuite(target: Target) {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
         await owner.agents.delete(sandbox.id, channelAgent.id);
+        // A custom chat: registered for an agent, then told of a message by the backend's key.
+        const chatAgent = await owner.agents.create(sandbox.id, {
+          name: "Contract chat",
+          description: "",
+          instructions: "",
+        });
+        const chat = await owner.channelConnections.create(sandbox.id, {
+          provider: "custom",
+          agent_id: chatAgent.id,
+          delivery_url: "https://chat.northwind.example/zupflow",
+          team: { id: "contract-chat" },
+          identity: { external_id: "u-contract", handle: "contract" },
+        });
+        const chatKey = await owner.apiKeys.create(org, { name: "Contract chat", environment: "sandbox" });
+        await withKey(chatKey.secret).channelConnections.sendEvent(sandbox.id, chat.connection.id, {
+          type: "message.created",
+          event_id: "ev-contract",
+          conversation: { id: "general", kind: "channel", name: "general" },
+          message: { id: "m-contract", text: "Hello", sent_at: new Date().toISOString() },
+          sender: { id: "u-person", name: "Contract person" },
+          mentions_agent: false,
+        });
+        await owner.channelConnections.delete(sandbox.id, chat.connection.id);
+        await owner.agents.delete(sandbox.id, chatAgent.id);
         // The provider's endpoint: it needs what the provider knows of an app, which only the target can say.
         await deliver(installed.app.id, { type: "url_verification", challenge: "contract" });
 
@@ -5843,14 +5872,16 @@ export function contractSuite(target: Target) {
         const org = fx.organization;
         const levels = await owner.channelSettings.toolLevels(org);
         expect(levels.map((l) => [l.provider, l.tool, l.level, l.effect, l.confirmed, l.updated_at])).toEqual(
-          CHANNEL_TOOL_NAMES.map((tool) => [
-            "slack",
-            tool,
-            CHANNEL_TOOLS[tool].level,
-            CHANNEL_TOOLS[tool].effect,
-            false,
-            null,
-          ]),
+          CHANNEL_PROVIDERS.flatMap((provider) =>
+            CHANNEL_TOOL_NAMES.map((tool) => [
+              provider,
+              tool,
+              CHANNEL_TOOLS[tool].level,
+              CHANNEL_TOOLS[tool].effect,
+              false,
+              null,
+            ]),
+          ),
         );
         const settings = await owner.channelSettings.get(org);
         expect(settings).toEqual({
@@ -6086,6 +6117,361 @@ export function contractSuite(target: Target) {
       });
     });
 
+    describe("custom chats", () => {
+      const sandbox = () => fx.workspaces.acmeSandbox.id;
+      /** A refusal as `status code`, or `succeeded`. */
+      const answer = async (promise: Promise<unknown>) => {
+        try {
+          await promise;
+          return "succeeded";
+        } catch (error) {
+          if (!(error instanceof ZupflowApiError)) throw error;
+          return `${error.status} ${error.code}`;
+        }
+      };
+      const register = (
+        workspaceId: WorkspaceId,
+        agentId: AgentId,
+        client: ZupflowClient = owner,
+        extra: Partial<CreateChannelConnectionInput> = {},
+      ) =>
+        client.channelConnections.create(workspaceId, {
+          provider: "custom",
+          agent_id: agentId,
+          delivery_url: "https://chat.northwind.example/zupflow/deliveries",
+          team: { id: "nw-chat", name: "Northwind chat" },
+          identity: { external_id: "u-helper", handle: "helper" },
+          ...extra,
+        });
+      const agentIn = (workspaceId: WorkspaceId, name = "Chat helper") =>
+        owner.agents.create(workspaceId, { name, description: "", instructions: "Be brief." });
+      const keyFor = async (environment: "sandbox" | "production", organization = fx.organization, client = owner) =>
+        withKey((await client.apiKeys.create(organization, { name: `Chat ${environment}`, environment })).secret);
+      const created = (id: string, extra: Record<string, unknown> = {}): ChannelConnectionEvent => ({
+        type: "message.created",
+        event_id: `ev-${id}`,
+        conversation: { id: "general", kind: "channel", name: "general" },
+        message: { id, text: `message ${id}`, sent_at: new Date().toISOString() },
+        sender: { id: "u-ana", name: "Ana Souza", handle: "ana" },
+        mentions_agent: false,
+        ...extra,
+      });
+
+      it("registers a custom chat for an agent, connected at once, its secret shown once", async () => {
+        const ws = sandbox();
+        const agent = await agentIn(ws);
+        const made = await register(ws, agent.id);
+        expect(made.signing_secret).toMatch(/^chsec_test_[0-9A-Za-z]{32}$/);
+        expect(made.connection).toMatchObject({
+          workspace_id: ws,
+          provider: "custom",
+          app_id: null,
+          agent_id: agent.id,
+          label: "helper",
+          status: "connected",
+          team: { id: "nw-chat", name: "Northwind chat", enterprise_id: null },
+          identity: { external_id: "u-helper", handle: "helper" },
+          delivery_url: "https://chat.northwind.example/zupflow/deliveries",
+        });
+        expect(made.connection.connected_at).not.toBeNull();
+        expect(made.agent_channel).toMatchObject({
+          workspace_id: ws,
+          agent_id: agent.id,
+          connection_id: made.connection.id,
+          ...agentChannelDefaults(),
+        });
+        expect(await owner.channelConnections.get(ws, made.connection.id)).toEqual(made.connection);
+        expect((await owner.channelConnections.list(ws, { agent_id: agent.id })).items).toEqual([made.connection]);
+        expect(await owner.agentChannels.list(ws, agent.id)).toEqual([made.agent_channel]);
+        // Shown once: no read, list or audit event carries it again.
+        const shown = JSON.stringify([
+          await owner.channelConnections.list(ws, { limit: 100 }),
+          await owner.agentChannels.list(ws, agent.id),
+          await owner.audit.list(fx.organization, { limit: 100 }),
+        ]);
+        expect(shown).not.toContain(made.signing_secret);
+
+        // One live custom connection per agent and team; another team is another connection.
+        expect(await answer(register(ws, agent.id))).toBe("409 channel_connection_exists");
+        const elsewhere = await register(ws, agent.id, owner, {
+          team: { id: "nw-chat-2" },
+          label: "Second chat",
+        });
+        expect(elsewhere.connection).toMatchObject({ label: "Second chat", team: { id: "nw-chat-2", name: null } });
+        expect(elsewhere.signing_secret).not.toBe(made.signing_secret);
+        // Removed, the agent and team are free again.
+        await owner.channelConnections.delete(ws, made.connection.id);
+        expect(await answer(owner.channelConnections.get(ws, made.connection.id))).toBe("404 not_found");
+        expect((await register(ws, agent.id)).connection.id).not.toBe(made.connection.id);
+      });
+
+      it("refuses what it can't deliver to, and what isn't a custom chat", async () => {
+        const ws = sandbox();
+        const agent = await agentIn(ws);
+        for (const url of [
+          "http://chat.northwind.example/zupflow",
+          "https://user:pass@chat.northwind.example/zupflow",
+          "https://chat.northwind.example/zupflow#here",
+          "not a url",
+        ]) {
+          expect(await answer(register(ws, agent.id, owner, { delivery_url: url })), url).toBe("422 insecure_url");
+        }
+        for (const url of ["https://10.0.0.1/zupflow", "https://localhost/zupflow", "https://[::1]/zupflow"]) {
+          expect(await answer(register(ws, agent.id, owner, { delivery_url: url })), url).toBe(
+            "422 destination_not_allowed",
+          );
+        }
+        const slack = {
+          provider: "slack",
+          agent_id: agent.id,
+          delivery_url: "https://chat.northwind.example/zupflow",
+          team: { id: "nw-chat" },
+          identity: { external_id: "u-helper", handle: "helper" },
+        };
+        expect(
+          await answer(owner.channelConnections.create(ws, slack as unknown as CreateChannelConnectionInput)),
+        ).toBe("400 validation_failed");
+        // An agent of another workspace, or none, is no agent here.
+        const other = await agentIn(fx.workspaces.qaPlayground.id);
+        expect(await answer(register(ws, other.id))).toBe("404 not_found");
+        // Managers, apps and Connect sessions are for providers whose apps Zupflow makes.
+        expect(
+          await answer(
+            owner.channelAppManagers.create(ws, {
+              provider: "custom",
+              method: "configuration_token",
+              ...TOKENS,
+            }),
+          ),
+        ).toBe("422 provider_not_managed");
+        expect(
+          await answer(
+            owner.connectSessions.create(ws, {
+              target: { kind: "channel_app_manager", provider: "custom" },
+              return_url: null,
+            }),
+          ),
+        ).toBe("422 provider_not_managed");
+        expect((await owner.channelConnections.list(ws, { agent_id: agent.id })).items).toEqual([]);
+      });
+
+      it("registers in Production only with the backend's key", async () => {
+        const acme = fx.workspaces.acme.id;
+        const agent = await agentIn(acme);
+        expect(await answer(register(acme, agent.id))).toBe("403 console_read_only_in_production");
+        const live = await keyFor("production");
+        const made = await register(acme, agent.id, live);
+        expect(made.signing_secret).toMatch(/^chsec_live_[0-9A-Za-z]{32}$/);
+        expect(made.connection.provider).toBe("custom");
+        // A Sandbox key reaches no Production workspace.
+        expect(await answer(register(acme, agent.id, await keyFor("sandbox")))).toBe("404 not_found");
+      });
+
+      it("hears messages from the backend's key, once each, and edits and deletions beside them", async () => {
+        const ws = sandbox();
+        const agent = await agentIn(ws);
+        const { connection } = await register(ws, agent.id);
+        const key = await keyFor("sandbox");
+        // Only an API key tells a connection what happened: the Console observes.
+        expect(await answer(owner.channelConnections.sendEvent(ws, connection.id, created("m-1")))).toBe(
+          "403 api_key_required",
+        );
+        expect(await key.channelConnections.sendEvent(ws, connection.id, created("m-1"))).toEqual({
+          recorded: true,
+          duplicate: false,
+        });
+        // The same message again, under another event ID, is the same message.
+        expect(
+          await key.channelConnections.sendEvent(ws, connection.id, { ...created("m-1"), event_id: "ev-again" }),
+        ).toEqual({ recorded: false, duplicate: true });
+        const conversation = must(
+          (await owner.channelConnections.conversations(ws, connection.id)).items.find(
+            (c) => c.external_id === "general",
+          ),
+          "the conversation",
+        );
+        expect(conversation).toMatchObject({ kind: "channel", name: "general", is_external: false });
+        const read = async () => (await owner.channelConnections.messages(ws, connection.id, conversation.id)).items;
+        const [first] = await read();
+        expect(first).toMatchObject({
+          direction: "inbound",
+          external_id: "m-1",
+          thread_key: "m-1",
+          text: "message m-1",
+          mentions: [],
+          author: { handle: "ana", display_name: "Ana Souza", is_automated: false },
+          edited_at: null,
+          deleted_at: null,
+        });
+        // A reply in its thread, mentioning the agent.
+        await key.channelConnections.sendEvent(
+          ws,
+          connection.id,
+          created("m-2", {
+            message: { id: "m-2", thread_id: "m-1", text: "@helper any news?", sent_at: new Date().toISOString() },
+            mentions_agent: true,
+            mentions: ["u-bea"],
+          }),
+        );
+        const reply = must(
+          (await read()).find((m) => m.external_id === "m-2"),
+          "the reply",
+        );
+        expect(reply).toMatchObject({ thread_key: "m-1", mentions: ["u-helper", "u-bea"] });
+
+        // Edited, then deleted: kept beside what it first said.
+        expect(
+          await key.channelConnections.sendEvent(ws, connection.id, {
+            type: "message.edited",
+            event_id: "ev-edit",
+            conversation: { id: "general" },
+            message: { id: "m-1", text: "message m-1, edited" },
+          }),
+        ).toEqual({ recorded: true, duplicate: false });
+        expect(
+          must(
+            (await read()).find((m) => m.external_id === "m-1"),
+            "m-1",
+          ).edited_at,
+        ).not.toBeNull();
+        await key.channelConnections.sendEvent(ws, connection.id, {
+          type: "message.deleted",
+          event_id: "ev-delete",
+          conversation: { id: "general" },
+          message: { id: "m-1" },
+        });
+        expect(
+          must(
+            (await read()).find((m) => m.external_id === "m-1"),
+            "m-1",
+          ).deleted_at,
+        ).not.toBeNull();
+        // A change to a message it never kept changes nothing.
+        expect(
+          await key.channelConnections.sendEvent(ws, connection.id, {
+            type: "message.deleted",
+            event_id: "ev-unknown",
+            conversation: { id: "general" },
+            message: { id: "m-unknown" },
+          }),
+        ).toEqual({ recorded: false, duplicate: false });
+
+        // A DM's top level is one thread: one session for the whole conversation.
+        await key.channelConnections.sendEvent(
+          ws,
+          connection.id,
+          created("d-1", { conversation: { id: "dm-ana", kind: "dm" } }),
+        );
+        const dm = must(
+          (await owner.channelConnections.conversations(ws, connection.id, { kind: "dm" })).items[0],
+          "the DM",
+        );
+        expect(dm).toMatchObject({ external_id: "dm-ana", name: null });
+        expect((await owner.channelConnections.messages(ws, connection.id, dm.id)).items[0]).toMatchObject({
+          thread_key: "",
+        });
+
+        expect(
+          await answer(
+            key.channelConnections.sendEvent(ws, connection.id, {
+              type: "message.created",
+            } as unknown as ChannelConnectionEvent),
+          ),
+        ).toBe("400 validation_failed");
+      });
+
+      it("hears only its own connections, in its own organization and workspace", async () => {
+        const ws = sandbox();
+        const agent = await agentIn(ws);
+        const { connection } = await register(ws, agent.id);
+        const key = await keyFor("sandbox");
+        await key.channelConnections.sendEvent(ws, connection.id, created("m-1"));
+        const before = JSON.stringify([
+          await owner.channelConnections.get(ws, connection.id),
+          await owner.channelConnections.conversations(ws, connection.id, { limit: 100 }),
+        ]);
+        // A Slack connection is told by Slack, never through this route.
+        const slack = must(
+          (await owner.channelConnections.list(ws, { limit: 100 })).items.find((c) => c.provider === "slack"),
+          "Slack connection",
+        );
+        expect(await answer(key.channelConnections.sendEvent(ws, slack.id, created("m-2")))).toBe(
+          "409 not_custom_connection",
+        );
+        // Through another workspace of the organization, or with a key of another environment or organization.
+        const qa = fx.workspaces.qaPlayground.id;
+        const outsiderKey = await keyFor("sandbox", fx.otherOrganization, as("outsider"));
+        const harborSandbox = must(
+          (await as("outsider").workspaces.list(fx.otherOrganization, { environment: "sandbox", limit: 100 })).items[0],
+          "larkspur sandbox",
+        );
+        for (const [what, sent] of [
+          ["sibling workspace", () => key.channelConnections.sendEvent(qa, connection.id, created("m-3"))],
+          [
+            "production key",
+            async () => (await keyFor("production")).channelConnections.sendEvent(ws, connection.id, created("m-4")),
+          ],
+          ["other organization", () => outsiderKey.channelConnections.sendEvent(ws, connection.id, created("m-5"))],
+          [
+            "other organization, through its own workspace",
+            () => outsiderKey.channelConnections.sendEvent(harborSandbox.id, connection.id, created("m-6")),
+          ],
+          [
+            "other organization registering here",
+            () => register(ws, agent.id, outsiderKey, { team: { id: "nw-chat-x" } }),
+          ],
+          [
+            "other organization, this agent, its own workspace",
+            () => register(harborSandbox.id, agent.id, outsiderKey, { team: { id: "nw-chat-y" } }),
+          ],
+        ] as const) {
+          expect(await answer(sent()), what).toBe("404 not_found");
+        }
+        expect(
+          JSON.stringify([
+            await owner.channelConnections.get(ws, connection.id),
+            await owner.channelConnections.conversations(ws, connection.id, { limit: 100 }),
+          ]),
+        ).toBe(before);
+        // Disconnected, it hears nothing more.
+        await owner.channelConnections.delete(ws, connection.id);
+        expect(await answer(key.channelConnections.sendEvent(ws, connection.id, created("m-7")))).toBe("404 not_found");
+      });
+
+      it("offers a custom chat's tools at the organization's levels", async () => {
+        const levels = await owner.channelSettings.toolLevels(fx.organization);
+        expect(levels.filter((l) => l.provider === "custom").map((l) => l.tool)).toEqual(CHANNEL_TOOL_NAMES);
+        const set = await owner.channelSettings.setToolLevels(fx.organization, {
+          provider: "custom",
+          levels: [{ tool: "send_message", level: "deny" }],
+        });
+        expect(set.find((l) => l.provider === "custom" && l.tool === "send_message")).toMatchObject({
+          level: "deny",
+          confirmed: true,
+        });
+        expect(set.find((l) => l.provider === "slack" && l.tool === "send_message")).toMatchObject({
+          level: "approve",
+          confirmed: false,
+        });
+        const ws = sandbox();
+        const agent = await agentIn(ws);
+        const { connection, agent_channel } = await register(ws, agent.id);
+        expect(
+          await answer(
+            owner.agentChannels.put(ws, agent.id, connection.id, {
+              ...settingsOf(agent_channel),
+              tools: ["send_message"],
+            }),
+          ),
+        ).toBe("422 tool_denied");
+        const put = await owner.agentChannels.put(ws, agent.id, connection.id, {
+          ...settingsOf(agent_channel),
+          tools: ["reply", "read_thread"],
+        });
+        expect(put.tools).toEqual(["reply", "read_thread"]);
+      });
+    });
+
     describe("the viewer role", () => {
       it("reads what a developer reads", async () => {
         const reads = (c: ZupflowClient) => async () => {
@@ -6257,6 +6643,17 @@ export function contractSuite(target: Target) {
           [
             "createChannelApp",
             () => c.channelApps.create(w, { agent_id: t.agent.id, manager_id: channel().manager.id }),
+          ],
+          [
+            "createChannelConnection",
+            () =>
+              c.channelConnections.create(w, {
+                provider: "custom",
+                agent_id: t.agent.id,
+                delivery_url: "https://chat.northwind.example/viewer",
+                team: { id: "viewer-chat" },
+                identity: { external_id: "u-viewer", handle: "viewer" },
+              }),
           ],
           [
             "updateChannelConnection",

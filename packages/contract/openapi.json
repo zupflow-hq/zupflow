@@ -1247,6 +1247,12 @@
               "type": "string"
             }
           },
+          "delivery_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "connected_at": {
             "anyOf": [
               {
@@ -1287,6 +1293,7 @@
           "team",
           "identity",
           "granted_scopes",
+          "delivery_url",
           "connected_at",
           "last_event_at",
           "created_at",
@@ -1306,6 +1313,265 @@
         "required": [
           "session",
           "channel_connection"
+        ]
+      },
+      "ChannelConnectionEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "message.created"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "conversation": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "channel",
+                      "private_channel",
+                      "dm",
+                      "group_dm"
+                    ]
+                  },
+                  "name": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 300
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ]
+              },
+              "message": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "thread_id": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 40000
+                  },
+                  "sent_at": {
+                    "$ref": "#/components/schemas/Instant"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text",
+                  "sent_at"
+                ]
+              },
+              "sender": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 300
+                  },
+                  "handle": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "is_automated": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ]
+              },
+              "mentions_agent": {
+                "type": "boolean"
+              },
+              "mentions": {
+                "maxItems": 50,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                }
+              }
+            },
+            "required": [
+              "type",
+              "event_id",
+              "conversation",
+              "message",
+              "sender",
+              "mentions_agent"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "message.edited"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "conversation": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "message": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 40000
+                  },
+                  "edited_at": {
+                    "$ref": "#/components/schemas/Instant"
+                  }
+                },
+                "required": [
+                  "id",
+                  "text"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "event_id",
+              "conversation",
+              "message"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "message.deleted"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "conversation": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "message": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "deleted_at": {
+                    "$ref": "#/components/schemas/Instant"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "event_id",
+              "conversation",
+              "message"
+            ]
+          }
+        ]
+      },
+      "ChannelConnectionEventResult": {
+        "type": "object",
+        "properties": {
+          "recorded": {
+            "type": "boolean"
+          },
+          "duplicate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded",
+          "duplicate"
         ]
       },
       "ChannelConnectionId": {
@@ -1826,7 +2092,8 @@
       "ChannelProvider": {
         "type": "string",
         "enum": [
-          "slack"
+          "slack",
+          "custom"
         ]
       },
       "ChannelSettings": {
@@ -2598,6 +2865,25 @@
           "secret"
         ]
       },
+      "CreatedChannelConnection": {
+        "type": "object",
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/ChannelConnection"
+          },
+          "agent_channel": {
+            "$ref": "#/components/schemas/AgentChannel"
+          },
+          "signing_secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "agent_channel",
+          "signing_secret"
+        ]
+      },
       "CreatedConnectSession": {
         "type": "object",
         "properties": {
@@ -2758,6 +3044,48 @@
         "required": [
           "endpoint",
           "signing_secret"
+        ]
+      },
+      "CustomChannelDelivery": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "message.post",
+              "message.edit",
+              "message.delete",
+              "reaction.add",
+              "reaction.remove"
+            ]
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "emoji": {
+            "type": "string"
+          },
+          "send_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "thread_id",
+          "send_id"
         ]
       },
       "DefaultMemoryType": {
@@ -16772,7 +17100,7 @@
       },
       "post": {
         "operationId": "createChannelAppManager",
-        "summary": "Link a team with a configuration token, so Zupflow can create apps for the workspace's agents there. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). A token the provider refuses is `422 invalid_configuration_token`; a provider this deployment doesn't reach (see `listChannelProviders`) is `501 channel_providers_not_configured`",
+        "summary": "Link a team with a configuration token, so Zupflow can create apps for the workspace's agents there. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). A token the provider refuses is `422 invalid_configuration_token`; a provider whose apps Zupflow doesn't make (`custom`) is `422 provider_not_managed`; a provider this deployment doesn't reach (see `listChannelProviders`) is `501 channel_providers_not_configured`",
         "security": [
           {
             "consoleSession": [],
@@ -17504,6 +17832,155 @@
             "$ref": "#/components/responses/Error"
           }
         }
+      },
+      "post": {
+        "operationId": "createChannelConnection",
+        "summary": "Register your own chat as a `custom` connection for one agent: connected at once, with the agent's channel at its defaults, and its signing secret shown once. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). `422 insecure_url` for a delivery URL that isn't `https://`; `409 channel_connection_exists` while the agent has a live `custom` connection to that team",
+        "security": [
+          {
+            "consoleSession": [],
+            "organization": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "x-zupflow-callers": [
+          "console",
+          "api_key"
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            },
+            "description": "A malformed ID, or an ID of another type, answers 404 like a missing one."
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta",
+                    "error"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CreatedChannelConnection"
+                    },
+                    "meta": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Meta"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-zupflow-shows-secret-once": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "const": "custom"
+                  },
+                  "agent_id": {
+                    "$ref": "#/components/schemas/AgentId"
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  },
+                  "delivery_url": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "team": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                      },
+                      "name": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 300
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  },
+                  "identity": {
+                    "type": "object",
+                    "properties": {
+                      "external_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                      },
+                      "handle": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100
+                      }
+                    },
+                    "required": [
+                      "external_id",
+                      "handle"
+                    ]
+                  }
+                },
+                "required": [
+                  "provider",
+                  "agent_id",
+                  "delivery_url",
+                  "team",
+                  "identity"
+                ]
+              }
+            }
+          }
+        }
       }
     },
     "/v1/workspaces/{ws}/channel-connections/{channel_connection}": {
@@ -17945,6 +18422,91 @@
           },
           "default": {
             "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{ws}/channel-connections/{channel_connection}/events": {
+      "post": {
+        "operationId": "receiveChannelConnectionEvent",
+        "summary": "What your chat sends a `custom` connection: a message created, edited or deleted. Answers `202`; a new message the agent should answer starts or joins its run in the thread's session. A message is recorded once per conversation and message ID (`duplicate: true` after). API keys only (`403 api_key_required` for the Console); a connection of another provider is `409 not_custom_connection`, a disconnected one `409 channel_connection_disconnected`",
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
+        "x-zupflow-callers": [
+          "api_key"
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            },
+            "description": "A malformed ID, or an ID of another type, answers 404 like a missing one."
+          },
+          {
+            "name": "channel_connection",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChannelConnectionId"
+            },
+            "description": "A malformed ID, or an ID of another type, answers 404 like a missing one."
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted: a job finishes it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta",
+                    "error"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ChannelConnectionEventResult"
+                    },
+                    "meta": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Meta"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelConnectionEvent"
+              }
+            }
           }
         }
       }

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { signWebhook, verifyWebhook, ZupflowWebhookError } from "./webhooks";
+import { signWebhook, verifyChannelDelivery, verifyWebhook, ZupflowWebhookError } from "./webhooks";
 
 const event = {
   id: "evt_034HXHH2LZFzvoaSAhfGVC",
@@ -146,5 +146,33 @@ describe("verifyWebhook", () => {
     const verified = await verifyWebhook(newer, expected(newer, secret, t), secret, { now });
     expect(verified.known).toBe(false);
     expect(verified.event).toEqual(JSON.parse(newer));
+  });
+});
+
+describe("verifyChannelDelivery", () => {
+  const delivery = {
+    type: "message.post",
+    conversation_id: "D042",
+    thread_id: null,
+    text: "On it.",
+    send_id: "run_034HXHH2LZFzvoaSAhfGVD",
+  };
+  const raw = JSON.stringify(delivery);
+  const key = "chsec_test_secret";
+
+  it("returns a delivery signed with the connection's secret", async () => {
+    expect(await verifyChannelDelivery(raw, expected(raw, key, t), key, { now })).toEqual(delivery);
+  });
+
+  it("refuses another secret, a stale timestamp and a body that isn't a delivery", async () => {
+    expect(await outcome(verifyChannelDelivery(raw, expected(raw, "chsec_test_other", t), key, { now }))).toBe(
+      "signature_mismatch",
+    );
+    expect(await outcome(verifyChannelDelivery(raw, expected(raw, key, t - 301), key, { now }))).toBe(
+      "timestamp_out_of_range",
+    );
+    const other = JSON.stringify({ ...delivery, type: "message.archive" });
+    expect(await outcome(verifyChannelDelivery(other, expected(other, key, t), key, { now }))).toBe("invalid_payload");
+    expect(await outcome(verifyChannelDelivery(raw, expected(raw, key, t), "", { now }))).toBe("TypeError");
   });
 });

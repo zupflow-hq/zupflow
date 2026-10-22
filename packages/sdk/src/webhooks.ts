@@ -5,6 +5,7 @@
  * and fails the signature.
  */
 import {
+  CustomChannelDelivery,
   WEBHOOK_DELIVERY_TYPES,
   type WebhookDeliveryType,
   WebhookEvent,
@@ -91,11 +92,55 @@ export async function verifyWebhook(
   options: VerifyWebhookOptions = {},
 ): Promise<VerifiedWebhook> {
   if (!secret) throw new TypeError("verifyWebhook needs the endpoint's signing secret.");
+  const json = await verifiedJson("verifyWebhook", rawBody, signature, secret, options);
+  const envelope = WebhookEventEnvelope.safeParse(json);
+  if (!envelope.success) throw new ZupflowWebhookError("invalid_payload", "The body isn't a Zupflow event.");
+  if (!KNOWN.has(envelope.data.type)) return { known: false, event: envelope.data };
+  const event = WebhookEvent.safeParse(json);
+  if (!event.success) {
+    throw new ZupflowWebhookError("invalid_payload", `The body isn't a valid ${envelope.data.type} event.`);
+  }
+  return { known: true, event: event.data };
+}
+
+/**
+ * Verify what Zupflow posts to a `custom` channel connection's delivery URL
+ * and return it: signed as webhooks are, with the connection's signing secret
+ * (`chsec_…`), and checked against `CustomChannelDelivery`. Throws
+ * {@link ZupflowWebhookError} like {@link verifyWebhook}. A post may come
+ * again with the same `send_id` when Zupflow lost your answer: answer it
+ * with the `message_id` you gave the first time.
+ *
+ * @param rawBody The request body exactly as received.
+ * @param signature The `Zupflow-Signature` header.
+ * @param secret The connection's signing secret.
+ */
+export async function verifyChannelDelivery(
+  rawBody: string | Uint8Array,
+  signature: string | null | undefined,
+  secret: string,
+  options: VerifyWebhookOptions = {},
+): Promise<CustomChannelDelivery> {
+  if (!secret) throw new TypeError("verifyChannelDelivery needs the connection's signing secret.");
+  const json = await verifiedJson("verifyChannelDelivery", rawBody, signature, secret, options);
+  const delivery = CustomChannelDelivery.safeParse(json);
+  if (!delivery.success) throw new ZupflowWebhookError("invalid_payload", "The body isn't a channel delivery.");
+  return delivery.data;
+}
+
+/** The body as JSON, once its signature and timestamp are checked. */
+async function verifiedJson(
+  caller: string,
+  rawBody: string | Uint8Array,
+  signature: string | null | undefined,
+  secret: string,
+  options: VerifyWebhookOptions,
+): Promise<unknown> {
   const tolerance = options.toleranceSeconds ?? WEBHOOK_TOLERANCE_SECONDS;
   const now = (options.now ?? Date.now)() / 1000;
   // Fail closed: a tolerance or clock that isn't a real number must not turn the replay check off.
   if (!Number.isFinite(tolerance) || tolerance < 0 || !Number.isFinite(now)) {
-    throw new TypeError("verifyWebhook needs a finite, non-negative tolerance and a finite clock.");
+    throw new TypeError(`${caller} needs a finite, non-negative tolerance and a finite clock.`);
   }
   if (!signature) throw new ZupflowWebhookError("missing_signature", "The delivery has no Zupflow-Signature header.");
   let timestamp: string | undefined;
@@ -126,20 +171,11 @@ export async function verifyWebhook(
   if (!candidates.some((candidate) => constantTimeEqual(candidate, expected))) {
     throw new ZupflowWebhookError("signature_mismatch", "The signature doesn't match this endpoint's secret.");
   }
-  let json: unknown;
   try {
-    json = JSON.parse(new TextDecoder().decode(body));
+    return JSON.parse(new TextDecoder().decode(body));
   } catch {
     throw new ZupflowWebhookError("invalid_payload", "The body isn't JSON.");
   }
-  const envelope = WebhookEventEnvelope.safeParse(json);
-  if (!envelope.success) throw new ZupflowWebhookError("invalid_payload", "The body isn't a Zupflow event.");
-  if (!KNOWN.has(envelope.data.type)) return { known: false, event: envelope.data };
-  const event = WebhookEvent.safeParse(json);
-  if (!event.success) {
-    throw new ZupflowWebhookError("invalid_payload", `The body isn't a valid ${envelope.data.type} event.`);
-  }
-  return { known: true, event: event.data };
 }
 
 /**

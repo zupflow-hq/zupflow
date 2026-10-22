@@ -98,12 +98,26 @@ export type ConnectSessionStatus = z.infer<typeof ConnectSessionStatus>;
 /**
  * The communication channels an agent can be reached on. A registry, like
  * model providers: adding one is an entry here and a provider on the server.
+ * `custom` is a chat your own product runs: it registers a connection for
+ * one agent through the API, sends its messages to Zupflow and receives the
+ * agent's at its own delivery URL.
  */
-export const CHANNEL_PROVIDERS = ["slack"] as const;
+export const CHANNEL_PROVIDERS = ["slack", "custom"] as const;
 export const ChannelProvider = named("ChannelProvider", z.enum(CHANNEL_PROVIDERS));
 export type ChannelProvider = z.infer<typeof ChannelProvider>;
 /** Each channel provider's name, as people know it. */
-export const CHANNEL_PROVIDER_NAMES: Record<ChannelProvider, string> = { slack: "Slack" };
+export const CHANNEL_PROVIDER_NAMES: Record<ChannelProvider, string> = { slack: "Slack", custom: "Custom chat" };
+/**
+ * The providers whose apps Zupflow makes and installs itself: only these are
+ * linked as teams, given apps and named by channel Connect sessions. Any
+ * other answers `422 provider_not_managed` there.
+ */
+export const MANAGED_CHANNEL_PROVIDERS = ["slack"] as const satisfies readonly ChannelProvider[];
+export type ManagedChannelProvider = (typeof MANAGED_CHANNEL_PROVIDERS)[number];
+/** Whether Zupflow makes and installs this provider's apps. */
+export function isManagedChannelProvider(provider: ChannelProvider): provider is ManagedChannelProvider {
+  return (MANAGED_CHANNEL_PROVIDERS as readonly ChannelProvider[]).includes(provider);
+}
 
 // ---------------------------------------------------------------------------
 // Console sign-in (decision 0020)
@@ -802,7 +816,9 @@ export type CreateAppConnectSessionInput = z.infer<typeof CreateAppConnectSessio
  * A channel session. `channel_app_manager` links a team for the provider
  * (Slack: a configuration token, pasted on the hosted page); `channel_app`
  * installs that generated app, which must be `awaiting_install` or
- * `installed` (a reinstall), else `409 channel_app_not_ready`. Developers
+ * `installed` (a reinstall), else `409 channel_app_not_ready`. A
+ * `channel_app_manager` target names a provider whose apps Zupflow makes
+ * (`422 provider_not_managed` for `custom`). Developers
  * and API keys only; the Console can't start one in Production
  * (`403 console_read_only_in_production`).
  */
@@ -1629,8 +1645,9 @@ export type ChannelHandler = z.infer<typeof ChannelHandler>;
 
 /**
  * An installed app: one team, one identity (in Slack, the app's bot user),
- * one agent. Its short ID comes from the same pool as installations', so a
- * channel tool never shares a name with an app tool.
+ * one agent. A `custom` connection is registered through the API instead,
+ * for one agent, with no app. Its short ID comes from the same pool as
+ * installations', so a channel tool never shares a name with an app tool.
  */
 export const ChannelConnection = named(
   "ChannelConnection",
@@ -1638,9 +1655,9 @@ export const ChannelConnection = named(
     id: idSchema("channel_connection"),
     workspace_id: idSchema("workspace"),
     provider: ChannelProvider,
-    /** The generated app it installed. */
+    /** The generated app it installed; null for a `custom` connection. */
     app_id: idSchema("channel_app").nullable(),
-    /** The agent it belongs to: its app's. */
+    /** The agent it belongs to: its app's, or the one a `custom` connection was registered for. */
     agent_id: idSchema("agent").nullable(),
     short_id: InstallationShortId,
     label: z.string(),
@@ -1650,6 +1667,8 @@ export const ChannelConnection = named(
     /** Who the agent is in the team: the provider's ID and handle. */
     identity: z.object({ external_id: z.string(), handle: z.string() }),
     granted_scopes: z.array(z.string()),
+    /** `custom`: where Zupflow posts the agent's messages, signed with the connection's secret; null otherwise. */
+    delivery_url: z.string().nullable(),
     connected_at: instant.nullable(),
     last_event_at: instant.nullable(),
     created_at: instant,
@@ -1665,15 +1684,135 @@ export const ChannelConnectionListQuery = PageQuery.extend({
 });
 export type ChannelConnectionListQuery = z.infer<typeof ChannelConnectionListQuery>;
 
+export const ChannelConversationKind = z.enum(["channel", "private_channel", "dm", "group_dm"]);
+export type ChannelConversationKind = z.infer<typeof ChannelConversationKind>;
+
+/** An ID from your own chat: 1 to 100 characters, surrounding spaces ignored. */
+const customId = z.string().trim().min(1).max(100);
+
+/**
+ * Registers your own chat as a `custom` connection for one agent: its team
+ * (your tenant), the identity the agent posts as there, and `delivery_url`,
+ * the `https://` endpoint Zupflow posts the agent's messages to (`422
+ * insecure_url` otherwise). The connection is `connected` at once, with the
+ * agent's channel on it at its defaults. One live `custom` connection per
+ * agent and team (`409 channel_connection_exists`). Developers and API keys;
+ * the Console can't in Production (`403 console_read_only_in_production`).
+ */
+export const CreateChannelConnectionInput = z.object({
+  provider: z.literal("custom"),
+  agent_id: idSchema("agent"),
+  /** 1 to 40 characters; the identity's handle when left out. */
+  label: z.string().trim().min(1).max(40).optional(),
+  /** Up to 2,000 characters, `https://`, with no user name, password or fragment. */
+  delivery_url: z.string().max(2000),
+  team: z.object({ id: customId, name: z.string().trim().min(1).max(300).nullable().optional() }),
+  identity: z.object({ external_id: customId, handle: customId }),
+});
+export type CreateChannelConnectionInput = z.infer<typeof CreateChannelConnectionInput>;
+
+/** A conversation in your chat, as an event names it. */
+const customConversation = z.object({
+  id: customId,
+  kind: ChannelConversationKind,
+  /** Null for a DM. */
+  name: z.string().trim().min(1).max(300).nullable().optional(),
+});
+
+/**
+ * A new message in your chat. `thread_id` is the thread's first message,
+ * absent or null at the top level: a top-level message in a channel starts
+ * its own thread, and a DM's top level is one thread, so one session.
+ * `mentions_agent` says it mentions the connection's identity; `mentions`
+ * are other people's IDs. Text is kept as sent, up to 40,000 characters.
+ */
+export const CustomMessageCreated = z.object({
+  type: z.literal("message.created"),
+  /** Your ID for this delivery; a message is recorded once by its own ID whatever this says. */
+  event_id: z.string().trim().min(1).max(200),
+  conversation: customConversation,
+  message: z.object({
+    id: customId,
+    thread_id: customId.nullable().optional(),
+    text: z.string().max(40000),
+    sent_at: instant,
+  }),
+  sender: z.object({
+    id: customId,
+    name: z.string().trim().min(1).max(300),
+    handle: z.string().trim().min(1).max(100).nullable().optional(),
+    /** An app or integration posting automatically. */
+    is_automated: z.boolean().optional(),
+  }),
+  mentions_agent: z.boolean(),
+  mentions: z.array(customId).max(50).optional(),
+});
+/** A message's new text; only a message Zupflow kept changes, beside what it first said. */
+export const CustomMessageEdited = z.object({
+  type: z.literal("message.edited"),
+  event_id: z.string().trim().min(1).max(200),
+  conversation: z.object({ id: customId }),
+  message: z.object({ id: customId, text: z.string().max(40000), edited_at: instant.optional() }),
+});
+/** A message deleted. */
+export const CustomMessageDeleted = z.object({
+  type: z.literal("message.deleted"),
+  event_id: z.string().trim().min(1).max(200),
+  conversation: z.object({ id: customId }),
+  message: z.object({ id: customId, deleted_at: instant.optional() }),
+});
+
+/**
+ * What your chat sends a `custom` connection. A message is recorded once
+ * per conversation and message ID: sending it again answers
+ * `duplicate: true` and changes nothing.
+ */
+export const ChannelConnectionEvent = named(
+  "ChannelConnectionEvent",
+  z.discriminatedUnion("type", [CustomMessageCreated, CustomMessageEdited, CustomMessageDeleted]),
+);
+export type ChannelConnectionEvent = z.infer<typeof ChannelConnectionEvent>;
+
+/** `recorded`: the event changed what Zupflow keeps; `duplicate`: it was recorded before. */
+export const ChannelConnectionEventResult = named(
+  "ChannelConnectionEventResult",
+  z.object({ recorded: z.boolean(), duplicate: z.boolean() }),
+);
+export type ChannelConnectionEventResult = z.infer<typeof ChannelConnectionEventResult>;
+
+/**
+ * What Zupflow posts to a `custom` connection's `delivery_url`, signed with
+ * its secret (`Zupflow-Signature`, as webhooks). `send_id` is the same on
+ * every attempt of one send: Zupflow sends a post again with the same
+ * `send_id` when an answer was lost, so treat a repeat as the first.
+ * Answer `message.post` with `{ "message_id": "…" }`, your ID for it; any
+ * `2xx` is done. `429` waits, `5xx` and timeouts are tried again, `401` or
+ * `403` stop the connection's calls, `404` on a delete is done.
+ */
+export const CustomChannelDelivery = named(
+  "CustomChannelDelivery",
+  z.object({
+    type: z.enum(["message.post", "message.edit", "message.delete", "reaction.add", "reaction.remove"]),
+    conversation_id: z.string(),
+    /** The thread to post in; null at a DM's top level, and for edits, deletes and reactions. */
+    thread_id: z.string().nullable(),
+    /** The message an edit, delete or reaction is for. */
+    message_id: z.string().optional(),
+    /** Markdown, for a post or an edit. */
+    text: z.string().optional(),
+    /** An emoji's name, for a reaction. */
+    emoji: z.string().optional(),
+    send_id: z.string(),
+  }),
+);
+export type CustomChannelDelivery = z.infer<typeof CustomChannelDelivery>;
+
 /** A label of 1 to 40 characters, and the handler. */
 export const UpdateChannelConnectionInput = z.object({
   label: z.string().trim().min(1).max(40).optional(),
   handler: ChannelHandler.optional(),
 });
 export type UpdateChannelConnectionInput = z.infer<typeof UpdateChannelConnectionInput>;
-
-export const ChannelConversationKind = z.enum(["channel", "private_channel", "dm", "group_dm"]);
-export type ChannelConversationKind = z.infer<typeof ChannelConversationKind>;
 
 /** A conversation the connection has seen a message in. */
 export const ChannelConversation = named(
@@ -1827,6 +1966,18 @@ export const AgentChannel = named(
   }),
 );
 export type AgentChannel = z.infer<typeof AgentChannel>;
+
+/**
+ * The creating response, the only one that carries `signing_secret`
+ * (`chsec_test_…` or `chsec_live_…`): every delivery to `delivery_url` is
+ * signed with it, as webhooks are (`Zupflow-Signature: t=…,v1=…`, an
+ * HMAC-SHA256 of `"<t>.<raw body>"`). Shown once.
+ */
+export const CreatedChannelConnection = named(
+  "CreatedChannelConnection",
+  z.object({ connection: ChannelConnection, agent_channel: AgentChannel, signing_secret: z.string() }),
+);
+export type CreatedChannelConnection = z.infer<typeof CreatedChannelConnection>;
 
 /**
  * Every setting, replacing what was there. The connection must be the

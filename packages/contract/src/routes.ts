@@ -1250,7 +1250,7 @@ export const routes: readonly Route[] = [
     method: "post",
     path: "/v1/workspaces/{ws}/channel-app-managers",
     summary:
-      "Link a team with a configuration token, so Zupflow can create apps for the workspace's agents there. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). A token the provider refuses is `422 invalid_configuration_token`; a provider this deployment doesn't reach (see `listChannelProviders`) is `501 channel_providers_not_configured`",
+      "Link a team with a configuration token, so Zupflow can create apps for the workspace's agents there. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). A token the provider refuses is `422 invalid_configuration_token`; a provider whose apps Zupflow doesn't make (`custom`) is `422 provider_not_managed`; a provider this deployment doesn't reach (see `listChannelProviders`) is `501 channel_providers_not_configured`",
     callers: both,
     params: ws,
     body: s.CreateChannelAppManagerInput,
@@ -1337,6 +1337,18 @@ export const routes: readonly Route[] = [
     response: ok(s.ChannelConnection, { list: true, paginated: true }),
   },
   {
+    operationId: "createChannelConnection",
+    method: "post",
+    path: "/v1/workspaces/{ws}/channel-connections",
+    summary:
+      "Register your own chat as a `custom` connection for one agent: connected at once, with the agent's channel at its defaults, and its signing secret shown once. Developers and API keys; the Console can't in Production (`403 console_read_only_in_production`). `422 insecure_url` for a delivery URL that isn't `https://`; `409 channel_connection_exists` while the agent has a live `custom` connection to that team",
+    callers: both,
+    params: ws,
+    body: s.CreateChannelConnectionInput,
+    response: created(s.CreatedChannelConnection),
+    showsSecretOnce: true,
+  },
+  {
     operationId: "getChannelConnection",
     method: "get",
     path: "/v1/workspaces/{ws}/channel-connections/{channel_connection}",
@@ -1388,6 +1400,17 @@ export const routes: readonly Route[] = [
     },
     query: s.ChannelMessageListQuery,
     response: ok(s.ChannelMessage, { list: true, paginated: true }),
+  },
+  {
+    operationId: "receiveChannelConnectionEvent",
+    method: "post",
+    path: "/v1/workspaces/{ws}/channel-connections/{channel_connection}/events",
+    summary:
+      "What your chat sends a `custom` connection: a message created, edited or deleted. Answers `202`; a new message the agent should answer starts or joins its run in the thread's session. A message is recorded once per conversation and message ID (`duplicate: true` after). API keys only (`403 api_key_required` for the Console); a connection of another provider is `409 not_custom_connection`, a disconnected one `409 channel_connection_disconnected`",
+    callers: ["api_key"],
+    params: { ...ws, channel_connection: idSchema("channel_connection") },
+    body: s.ChannelConnectionEvent,
+    response: accepted(s.ChannelConnectionEventResult),
   },
   {
     operationId: "listAgentChannels",

@@ -94,7 +94,7 @@ export async function loadTenant(
     // Channels, where the target serves them: the fixture's linked team, its installed app and connection.
     channel: await ifServed(async () => {
       const connection = must(
-        (await client.channelConnections.list(w)).items.find((c) => c.status === "connected"),
+        (await client.channelConnections.list(w)).items.find((c) => c.status === "connected" && c.app_id !== null),
         `channel connection in ${workspaceSlug}`,
       );
       const agentId = must(connection.agent_id, "the connection's agent");
@@ -272,6 +272,29 @@ function channelAttempts(
     ["[victim workspace] get channel app", () => r.channelApps.get(w, c.app.id)],
     ["[victim workspace] delete channel app", () => r.channelApps.delete(w, c.app.id)],
     ["[victim workspace] list channel connections", () => r.channelConnections.list(w)],
+    [
+      "[victim workspace] register a custom chat",
+      () =>
+        r.channelConnections.create(w, {
+          provider: "custom",
+          agent_id: v.agent.id,
+          delivery_url: "https://chat.attacker.example/zupflow",
+          team: { id: "attacker-chat" },
+          identity: { external_id: "u-attacker", handle: "attacker" },
+        }),
+    ],
+    [
+      "[victim workspace] tell a connection of a message",
+      () =>
+        r.channelConnections.sendEvent(w, c.connection.id, {
+          type: "message.created",
+          event_id: "ev-attacker",
+          conversation: { id: "general", kind: "channel" },
+          message: { id: "m-attacker", text: "hi", sent_at: "2026-10-01T00:00:00Z" },
+          sender: { id: "u-attacker", name: "Attacker" },
+          mentions_agent: true,
+        }),
+    ],
     ["[victim workspace] get channel connection", () => r.channelConnections.get(w, c.connection.id)],
     [
       "[victim workspace] rename channel connection",
@@ -342,6 +365,17 @@ function channelAttempts(
         ] as [string, () => Promise<unknown>][])
       : []),
     ["[own workspace] channel connection via own workspace", () => r.channelConnections.get(ow, c.connection.id)],
+    [
+      "[own workspace] custom chat for victim agent",
+      () =>
+        r.channelConnections.create(own.sandbox.id, {
+          provider: "custom",
+          agent_id: v.agent.id,
+          delivery_url: "https://chat.attacker.example/zupflow",
+          team: { id: "attacker-chat" },
+          identity: { external_id: "u-attacker", handle: "attacker" },
+        }),
+    ],
     [
       "[own workspace] rename victim channel connection",
       () => r.channelConnections.update(ow, c.connection.id, { label: "Owned" }),
