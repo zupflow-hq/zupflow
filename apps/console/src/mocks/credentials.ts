@@ -33,3 +33,8 @@ export async function keyedDigest(domain: "api_key" | "idempotency", value: stri
   const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`zupflow.${domain}.v1\0${value}`));
   return Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+/** A `custom` channel connection's signing secret, shown once: `chsec_{live|test}_` and 32 base62 characters. */
+export function newChannelSigningSecret(environment: Environment) {
+  return `chsec_${environment === "production" ? "live" : "test"}_${randomBase62(32)}`;
+}

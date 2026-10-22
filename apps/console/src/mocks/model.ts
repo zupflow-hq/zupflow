@@ -585,6 +585,10 @@ export interface ChannelConnectionRow {
   workspace_id: WorkspaceId;
   provider: ChannelProvider;
   app_id: ChannelAppId | null;
+  /** A `custom` connection's agent; null for an app's, whose agent is its app's. */
+  agent_id: AgentId | null;
+  /** A `custom` connection's delivery URL; null otherwise. */
+  delivery_url: string | null;
   /** Drawn from the workspace's installation short IDs. */
   short_id: string;
   label: string;

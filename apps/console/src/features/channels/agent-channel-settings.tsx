@@ -1,6 +1,7 @@
 import {
   type AgentChannel,
   type AgentMessages,
+  CHANNEL_PROVIDER_NAMES,
   CHANNEL_TOOL_NAMES,
   CHANNEL_TOOLS,
   type ChannelAudience,
@@ -187,7 +188,10 @@ export function AgentChannelSettings({
       }}
     >
       <fieldset disabled={readOnly} className="contents">
-        <Group title="Tools" description={`What ${handle} may do in Slack, within your organization's levels.`}>
+        <Group
+          title="Tools"
+          description={`What ${handle} may do in ${CHANNEL_PROVIDER_NAMES[connection.provider]}, within your organization's levels.`}
+        >
           {levels.isError ? (
             <QueryError
               error={levels.error}
@@ -368,8 +372,13 @@ export function AgentChannelSettings({
               onValueChange={(v) => set("senders", v)}
               className="sm:grid-cols-2"
               options={[
-                choice("anyone", "Anyone in the team", "Every person in the Slack team who can reach it.", readOnly),
-                choice("listed", "Only people you list", "By the email address on their Slack profile.", readOnly),
+                choice("anyone", "Anyone in the team", "Every person in the team who can reach it.", readOnly),
+                choice(
+                  "listed",
+                  "Only people you list",
+                  "By the email address on their profile in the team.",
+                  readOnly,
+                ),
               ]}
             />
             {draft.senders === "listed" ? (

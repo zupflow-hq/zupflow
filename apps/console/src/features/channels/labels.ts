@@ -28,6 +28,7 @@ export const NO_CHANNEL_PROVIDERS =
 /** A provider's mark in the Console: a glyph on its color, like an app's icon. */
 export const CHANNEL_PROVIDER_ICON: Record<ChannelProvider, AppIcon> = {
   slack: { glyph: "#", color: "#4A154B" },
+  custom: { glyph: "@", color: "#35596B" },
 };
 
 type Tone = "success" | "warning" | "danger" | "neutral" | "info" | "live";

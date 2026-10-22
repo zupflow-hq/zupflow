@@ -87,8 +87,8 @@ function ConnectionPage() {
 
       {c?.status === "reconnect_required" ? (
         <p className="mb-6 rounded-xl border border-destructive/30 bg-danger-soft/60 p-3 text-sm">
-          Slack uninstalled the app or revoked its token, so the agent doesn't hear or answer messages here. Install it
-          again from the agent's Channels tab.
+          {CHANNEL_PROVIDER_NAMES[c.provider]} uninstalled the app or revoked its token, so the agent doesn't hear or
+          answer messages here. Install it again from the agent's Channels tab.
         </p>
       ) : c?.status === "disconnected" ? (
         <p className="mb-6 rounded-xl border bg-muted/50 p-3 text-sm text-muted-foreground">
@@ -136,15 +136,25 @@ function ConnectionPage() {
                 <MonoValue value={c.short_id} />
                 <p className="text-xs text-muted-foreground">Names this connection's tools to the agent.</p>
               </Property>
-              <Property label="Scopes granted">
-                <span className="flex flex-wrap gap-1.5">
-                  {c.granted_scopes.map((s) => (
-                    <code key={s} className="rounded border bg-muted/40 px-1.5 py-0.5 text-[11.5px]">
-                      {s}
-                    </code>
-                  ))}
-                </span>
-              </Property>
+              {c.delivery_url !== null ? (
+                <Property label="Delivery URL">
+                  <span className="font-mono text-xs break-all">{c.delivery_url}</span>
+                  <p className="text-xs text-muted-foreground">
+                    Where Zupflow posts the agent's messages, signed with the connection's secret. Your product
+                    registered this chat through the API.
+                  </p>
+                </Property>
+              ) : (
+                <Property label="Scopes granted">
+                  <span className="flex flex-wrap gap-1.5">
+                    {c.granted_scopes.map((s) => (
+                      <code key={s} className="rounded border bg-muted/40 px-1.5 py-0.5 text-[11.5px]">
+                        {s}
+                      </code>
+                    ))}
+                  </span>
+                </Property>
+              )}
               <Property label="Connected">
                 <RelativeTime iso={c.connected_at} />
               </Property>

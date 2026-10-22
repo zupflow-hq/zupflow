@@ -4,6 +4,7 @@ import {
   CHANNEL_PROVIDER_NAMES,
   CHANNEL_PROVIDERS,
   type ChannelAppManager,
+  type ChannelConnection,
   type ChannelProvider,
   type Organization,
   type Workspace,
@@ -37,12 +38,13 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { CHANNEL_PROVIDER_ICON, NO_CHANNEL_PROVIDERS, PRODUCTION_CHANNELS } from "@/features/channels/labels";
 import { LinkTeamDialog } from "@/features/channels/link-team-dialog";
-import { ChannelAppStatusPill, ManagerStatusPill } from "@/features/channels/status";
+import { ChannelAppStatusPill, ConnectionStatusPill, ManagerStatusPill } from "@/features/channels/status";
 import { canChange, useCurrentWorkspace, useDocumentTitle, useOrg } from "@/features/context";
 import {
   useAgents,
   useChannelAppManagers,
   useChannelApps,
+  useChannelConnections,
   useChannelProviders,
   useDeleteChannelAppManager,
 } from "@/features/queries";
@@ -150,6 +152,7 @@ function ChannelsPage() {
           ) : null}
         </div>
       )}
+      <CustomChats org={org} workspace={ws} agents={agents.data} />
       {offered.map((provider) => (
         <LinkTeamDialog
           key={provider}
@@ -160,6 +163,101 @@ function ChannelsPage() {
         />
       ))}
     </PageContainer>
+  );
+}
+
+/**
+ * Chats of the customer's own product, each registered for one agent
+ * through the API: shown once there is one. Connections are listed a page
+ * at a time; Slack's are under their teams above.
+ */
+function CustomChats({
+  org,
+  workspace,
+  agents,
+}: {
+  org: Organization;
+  workspace: Workspace;
+  agents: Agent[] | undefined;
+}) {
+  const navigate = useNavigate();
+  const connections = useChannelConnections(workspace.id);
+  const rows: ChannelConnection[] =
+    connections.data?.pages.flatMap((page) => page.items).filter((c) => c.provider === "custom") ?? [];
+  if (connections.isError) {
+    return (
+      <QueryError
+        error={connections.error}
+        onRetry={() => connections.refetch()}
+        what="custom chats"
+        className="mt-6"
+      />
+    );
+  }
+  if (rows.length === 0 && !connections.hasNextPage) return null;
+  const agentName = (id: string | null) => agents?.find((a) => a.id === id)?.name;
+  return (
+    <section className="mt-8">
+      <h3 className="mb-1 font-medium">{CHANNEL_PROVIDER_NAMES.custom}s</h3>
+      <p className="mb-3 text-sm text-muted-foreground">
+        Chats your product runs itself, each registered for one agent through the API. Zupflow posts the agent's
+        messages to the chat's delivery URL.
+      </p>
+      <Panel className="overflow-hidden">
+        {rows.length > 0 ? (
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="pl-4">Agent</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="hidden sm:table-cell">Team</TableHead>
+                <TableHead className="hidden pr-4 md:table-cell">Registered</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((connection) => (
+                <TableRow
+                  key={connection.id}
+                  {...rowLinkProps(() =>
+                    navigate({
+                      to: "/$org/w/$ws/channels/$connectionId",
+                      params: { org: org.slug, ws: workspace.id, connectionId: connection.id },
+                    }),
+                  )}
+                >
+                  <TableCell className="w-full max-w-0 py-3 pl-4">
+                    <p className="truncate font-medium">{agentName(connection.agent_id) ?? connection.label}</p>
+                    <p className="truncate text-xs text-muted-foreground">@{connection.identity.handle}</p>
+                  </TableCell>
+                  <TableCell>
+                    <ConnectionStatusPill status={connection.status} />
+                  </TableCell>
+                  <TableCell className="hidden max-w-48 truncate sm:table-cell">
+                    {connection.team.name ?? connection.team.id}
+                  </TableCell>
+                  <TableCell className="hidden pr-4 text-muted-foreground md:table-cell">
+                    <RelativeTime iso={connection.created_at} />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        ) : null}
+        {connections.hasNextPage ? (
+          <div className="flex justify-center border-t px-4 py-3">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => connections.fetchNextPage()}
+              disabled={connections.isFetchingNextPage}
+            >
+              {connections.isFetchingNextPage ? <Spinner /> : null}
+              Show more connections
+            </Button>
+          </div>
+        ) : null}
+      </Panel>
+    </section>
   );
 }
 

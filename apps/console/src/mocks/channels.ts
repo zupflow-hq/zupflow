@@ -26,6 +26,8 @@ import {
   type ChannelAppStatus,
   type ChannelConnection,
   type ChannelConnectionConnectResult,
+  ChannelConnectionEvent,
+  type ChannelConnectionEventResult,
   type ChannelConnectionStatus,
   ChannelConversationKind,
   type ChannelMessage,
@@ -35,8 +37,13 @@ import {
   type ChannelToolName,
   type ConnectTarget,
   type ChannelConversationKind as ConversationKind,
+  CreateChannelConnectionInput,
+  type CreatedChannelConnection,
   type Id,
   type IdKind,
+  isManagedChannelProvider,
+  MANAGED_CHANNEL_PROVIDERS,
+  type ManagedChannelProvider,
   type OrganizationId,
   type PutAgentChannelInput,
   ToolLevel,
@@ -44,6 +51,7 @@ import {
 } from "@zupflow/sdk";
 import { http } from "msw";
 import { z } from "zod";
+import { newChannelSigningSecret } from "./credentials";
 import { db } from "./db";
 import { FAKE_SCOPES } from "./fake-channel";
 import {
@@ -52,6 +60,7 @@ import {
   announceLifecycle,
   announceSession,
   assertConsoleMayAct,
+  assertPublicHttps,
   audit,
   body,
   clampedInt,
@@ -118,14 +127,14 @@ function fakeTeam(manager: ChannelAppManagerRow, workspaceName: string) {
 
 const tokenInput = z.string().trim().min(1, "Required.").max(4096, "Use 4,096 characters or fewer.");
 
-/** What a deployment's operator does so the server reaches a provider. */
-const SETUP_HINT: Record<ChannelProvider, string> = {
+/** What a deployment's operator does so the server reaches a provider whose apps Zupflow makes. */
+const SETUP_HINT: Record<ManagedChannelProvider, string> = {
   slack: "Ask its operator to set ZUPFLOW_PUBLIC_URL to the https:// address Slack reaches it at.",
 };
 
 /** The providers this deployment reaches, each with how a team is linked there. */
 function availableProviders() {
-  return CHANNEL_PROVIDERS.filter((provider) => db().channel_providers.includes(provider)).map((provider) => ({
+  return MANAGED_CHANNEL_PROVIDERS.filter((provider) => db().channel_providers.includes(provider)).map((provider) => ({
     provider,
     methods: ["configuration_token" as const],
   }));
@@ -135,7 +144,7 @@ function availableProviders() {
  * Checks both tokens with the fake provider: one containing `invalid` is
  * refused. A provider this deployment doesn't reach checks nothing.
  */
-function checkTokens(provider: ChannelProvider, input: { configuration_token: string; refresh_token: string }) {
+function checkTokens(provider: ManagedChannelProvider, input: { configuration_token: string; refresh_token: string }) {
   if (!db().channel_providers.includes(provider)) {
     const name = CHANNEL_PROVIDER_NAMES[provider];
     throw new ApiFailure(
@@ -152,6 +161,14 @@ function checkTokens(provider: ChannelProvider, input: { configuration_token: st
       `${name} refused that configuration token. Generate a new one in ${name}'s app settings and paste it with its refresh token.`,
       { configuration_token: `Refused by ${name}. Generate a new one and paste it with its refresh token.` },
     );
+  }
+}
+
+/** Teams are linked, and apps made, only for providers whose apps Zupflow makes. */
+function assertManaged(provider: ChannelProvider): asserts provider is ManagedChannelProvider {
+  if (!isManagedChannelProvider(provider)) {
+    const message = `Zupflow doesn't make apps for ${CHANNEL_PROVIDER_NAMES[provider]}: your product registers its connections through the API.`;
+    throw new ApiFailure(422, "provider_not_managed", message, { provider: message });
   }
 }
 
@@ -216,6 +233,11 @@ function appOf(d: Db, connection: ChannelConnectionRow) {
     : d.channel_apps.find((a) => sameWorkspace(a, connection) && a.id === connection.app_id);
 }
 
+/** The agent a connection belongs to: its app's, or the one a `custom` connection was registered for. */
+function agentOf(d: Db, connection: ChannelConnectionRow): AgentId | null {
+  return connection.agent_id ?? appOf(d, connection)?.agent_id ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Row → wire
 
@@ -260,7 +282,7 @@ export function toChannelConnection(row: ChannelConnectionRow): ChannelConnectio
     workspace_id: row.workspace_id,
     provider: row.provider,
     app_id: row.app_id,
-    agent_id: appOf(db(), row)?.agent_id ?? null,
+    agent_id: agentOf(db(), row),
     short_id: row.short_id,
     label: row.label,
     handler: row.handler,
@@ -268,6 +290,7 @@ export function toChannelConnection(row: ChannelConnectionRow): ChannelConnectio
     team: { id: row.team_id, name: row.team_name, enterprise_id: row.enterprise_id },
     identity: { external_id: row.identity_external_id, handle: row.handle },
     granted_scopes: row.granted_scopes,
+    delivery_url: row.delivery_url,
     connected_at: row.connected_at,
     last_event_at: row.last_event_at,
     created_at: row.created_at,
@@ -545,10 +568,15 @@ function deleteApp(d: Db, app: ChannelAppRow, at: string) {
   setAppStatus(app, "deleted", at);
 }
 
-/** An agent's apps go with it. */
+/** An agent's apps go with it, and its `custom` connections are disconnected, their history kept. */
 export function deleteAgentChannels(d: Db, agent: AgentRow, at: string) {
   for (const app of d.channel_apps) {
     if (sameWorkspace(app, agent) && app.agent_id === agent.id && app.status !== "deleted") deleteApp(d, app, at);
+  }
+  for (const connection of d.channel_connections) {
+    if (sameWorkspace(connection, agent) && connection.agent_id === agent.id) {
+      setConnectionStatus(connection, "disconnected", at);
+    }
   }
   d.agent_channels = d.agent_channels.filter((r) => !(sameWorkspace(r, agent) && r.agent_id === agent.id));
 }
@@ -600,6 +628,8 @@ function installApp(d: Db, app: ChannelAppRow, label: string, at: string): Chann
       workspace_id: app.workspace_id,
       provider: app.provider,
       app_id: app.id,
+      agent_id: null,
+      delivery_url: null,
       short_id: issueShortId(d.installation_short_ids, app),
       label: label.slice(0, 40) || agent.name.slice(0, 40),
       handler: "mention",
@@ -670,6 +700,7 @@ const targetInput = z.object({
 export function channelSessionTarget(access: WorkspaceAccess, json: unknown) {
   const input = validated(json, targetInput);
   if (input.target.kind === "channel_app_manager") {
+    assertManaged(input.target.provider);
     const target: ConnectTarget = { kind: "channel_app_manager", provider: input.target.provider, manager: null };
     return { target, label: CHANNEL_PROVIDER_NAMES[input.target.provider], return_url: input.return_url };
   }
@@ -758,6 +789,7 @@ export async function submitChannelCredentials(
     );
   }
   const input = await body(request, z.object({ values: tokensInput }));
+  assertManaged(session.target.provider);
   checkTokens(session.target.provider, input.values);
   const at = new Date().toISOString();
   const manager = newManager(
@@ -1011,6 +1043,140 @@ function receiveMessage(d: Db, connection: ChannelConnectionRow, raw: unknown, a
   );
 }
 
+// ---------------------------------------------------------------------------
+// Custom chats: your own product's chat, told through the API
+
+/** A delivery URL: `https://`, with no user name, password or fragment, to a public host. */
+function assertDeliveryUrl(value: string) {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  const secure =
+    url?.protocol === "https:" && url.hostname !== "" && !url.username && !url.password && !value.includes("#");
+  if (!secure) {
+    const message = "Use an https:// URL with no user name, password or fragment.";
+    throw new ApiFailure(422, "insecure_url", message, { delivery_url: message });
+  }
+  assertPublicHttps(value, "delivery_url");
+}
+
+type CustomCreated = Extract<ChannelConnectionEvent, { type: "message.created" }>;
+type CustomChanged = Exclude<ChannelConnectionEvent, { type: "message.created" }>;
+
+/** Saves a custom chat's message with its conversation and author, once per conversation and message ID. */
+function receiveCustomMessage(
+  d: Db,
+  connection: ChannelConnectionRow,
+  event: CustomCreated,
+  at: string,
+): ChannelConnectionEventResult {
+  const mine = ofConnection(connection);
+  let conversation = d.channel_conversations.find((c) => mine(c) && c.external_id === event.conversation.id);
+  if (!conversation) {
+    conversation = {
+      id: newId("channel_conversation"),
+      organization_id: connection.organization_id,
+      workspace_id: connection.workspace_id,
+      connection_id: connection.id,
+      external_id: event.conversation.id,
+      kind: event.conversation.kind,
+      name: event.conversation.name ?? null,
+      is_external: false,
+      identity_is_member: true,
+      last_message_at: null,
+      paused_until: null,
+      created_at: at,
+      updated_at: at,
+    } satisfies ChannelConversationRow;
+    d.channel_conversations.push(conversation);
+  }
+  const live = conversation;
+  if (d.channel_messages.some((m) => mine(m) && m.conversation_id === live.id && m.external_id === event.message.id)) {
+    return { recorded: false, duplicate: true };
+  }
+  // The agent's own post, echoed back: recorded as the connection's own.
+  const own = event.sender.id === connection.identity_external_id;
+  let author: ChannelPersonRow | undefined;
+  if (!own) {
+    author = d.channel_people.find((p) => mine(p) && p.external_id === event.sender.id);
+    if (!author) {
+      author = {
+        id: newId("channel_person"),
+        organization_id: connection.organization_id,
+        workspace_id: connection.workspace_id,
+        connection_id: connection.id,
+        external_id: event.sender.id,
+        handle: event.sender.handle ?? null,
+        display_name: event.sender.name,
+        email: null,
+        is_automated: event.sender.is_automated ?? false,
+        first_seen_at: at,
+        updated_at: at,
+      };
+      d.channel_people.push(author);
+    }
+  }
+  const mentions = [
+    ...new Set([...(event.mentions_agent ? [connection.identity_external_id] : []), ...(event.mentions ?? [])]),
+  ];
+  const sentAt = new Date(event.message.sent_at).toISOString();
+  const message: ChannelMessageRow = {
+    id: newId("channel_message"),
+    organization_id: connection.organization_id,
+    workspace_id: connection.workspace_id,
+    connection_id: connection.id,
+    conversation_id: live.id,
+    external_id: event.message.id,
+    thread_key: event.message.thread_id ?? (live.kind === "dm" ? "" : event.message.id),
+    direction: own ? "outbound" : "inbound",
+    author_person_id: author?.id ?? null,
+    text: event.message.text,
+    mentions,
+    run_id: null,
+    tool_call_id: null,
+    agent_hop: 0,
+    sent_at: sentAt,
+    edited_at: null,
+    deleted_at: null,
+    created_at: at,
+  };
+  d.channel_messages.push(message);
+  live.last_message_at = sentAt;
+  live.updated_at = at;
+  announceLifecycle(
+    connection.organization_id,
+    connection.workspace_id,
+    {
+      type: message.direction === "inbound" ? "channel_message.received" : "channel_message.sent",
+      data: { object: "channel_message", id: message.id, connection_id: connection.id, conversation_id: live.id },
+    },
+    at,
+  );
+  return { recorded: true, duplicate: false };
+}
+
+/** An edit or deletion of a message the connection kept; one it never kept changes nothing. */
+function changeCustomMessage(
+  d: Db,
+  connection: ChannelConnectionRow,
+  event: CustomChanged,
+  at: string,
+): ChannelConnectionEventResult {
+  const mine = ofConnection(connection);
+  const conversation = d.channel_conversations.find((c) => mine(c) && c.external_id === event.conversation.id);
+  const message = conversation
+    ? d.channel_messages.find(
+        (m) => mine(m) && m.conversation_id === conversation.id && m.external_id === event.message.id,
+      )
+    : undefined;
+  if (!message) return { recorded: false, duplicate: false };
+  if (event.type === "message.edited") {
+    // What it first said is never rewritten: the mock keeps only when it changed.
+    message.edited_at = event.message.edited_at ? new Date(event.message.edited_at).toISOString() : at;
+  } else {
+    message.deleted_at = event.message.deleted_at ? new Date(event.message.deleted_at).toISOString() : at;
+  }
+  return { recorded: true, duplicate: false };
+}
+
 const callback = z.object({
   type: z.literal("event_callback"),
   event_id: z.string().min(1).max(200),
@@ -1066,6 +1232,7 @@ export function createChannelHandlers(
         requireRole(access, DEVELOPERS, "link teams");
         assertConsoleMayAct(access, "link teams");
         const input = await body(request, managerInput);
+        assertManaged(input.provider);
         checkTokens(input.provider, input);
         const row = newManager(
           { organization_id: access.org.id, workspace_id: access.workspace.id },
@@ -1100,6 +1267,7 @@ export function createChannelHandlers(
         assertConsoleMayAct(access, "replace a team's tokens");
         const row = findManager(access, params);
         const input = await body(request, tokensInput);
+        assertManaged(row.provider);
         checkTokens(row.provider, input);
         const at = now();
         row.token_last4 = input.configuration_token.slice(-4);
@@ -1261,10 +1429,137 @@ export function createChannelHandlers(
         const { cursor, limit } = page(url);
         const d = db();
         const rows = d.channel_connections
-          .filter((c) => inWorkspace(c, access.workspace) && (!agentId || appOf(d, c)?.agent_id === agentId))
+          .filter((c) => inWorkspace(c, access.workspace) && (!agentId || agentOf(d, c) === agentId))
           .sort(newestFirst);
         const { page: items, meta } = paginate(rows, cursor, limit);
         return ok(items.map(toChannelConnection), { meta });
+      }),
+    ),
+
+    http.post(
+      u("/v1/workspaces/:ws/channel-connections"),
+      route(async ({ request, params }) => {
+        const access = workspaceAccess(request, param(params, "ws"));
+        requireRole(access, DEVELOPERS, "register custom chats");
+        assertConsoleMayAct(access, "register custom chats");
+        const input = await body(request, CreateChannelConnectionInput);
+        const d = db();
+        const agent = findAgent(access, input.agent_id);
+        assertDeliveryUrl(input.delivery_url);
+        const taken = d.channel_connections.some(
+          (c) =>
+            inWorkspace(c, access.workspace) &&
+            c.provider === "custom" &&
+            c.agent_id === agent.id &&
+            c.team_id === input.team.id &&
+            c.status !== "disconnected",
+        );
+        if (taken) {
+          throw new ApiFailure(
+            409,
+            "channel_connection_exists",
+            `${agent.name} already has a custom chat connection to this team. Remove it first, or use it.`,
+          );
+        }
+        const at = now();
+        const row: ChannelConnectionRow = {
+          id: newId("channel_connection"),
+          organization_id: access.org.id,
+          workspace_id: access.workspace.id,
+          provider: "custom",
+          app_id: null,
+          agent_id: agent.id,
+          delivery_url: input.delivery_url,
+          short_id: issueShortId(d.installation_short_ids, {
+            organization_id: access.org.id,
+            workspace_id: access.workspace.id,
+          }),
+          label: input.label ?? input.identity.handle.slice(0, 40),
+          handler: "mention",
+          status: "connected",
+          team_id: input.team.id,
+          team_name: input.team.name ?? null,
+          enterprise_id: null,
+          identity_external_id: input.identity.external_id,
+          handle: input.identity.handle,
+          granted_scopes: [],
+          connected_at: at,
+          last_event_at: null,
+          created_at: at,
+          updated_at: at,
+        };
+        d.channel_connections.unshift(row);
+        const channel: AgentChannelRow = {
+          id: newId("agent_channel"),
+          organization_id: row.organization_id,
+          workspace_id: row.workspace_id,
+          agent_id: agent.id,
+          connection_id: row.id,
+          ...agentChannelDefaults(),
+          created_at: at,
+          updated_at: at,
+        };
+        d.agent_channels.push(channel);
+        announceLifecycle(
+          row.organization_id,
+          row.workspace_id,
+          {
+            type: "channel_connection.status_changed",
+            data: { object: "channel_connection", id: row.id, app_id: null, status: "connected" },
+          },
+          at,
+        );
+        audit(
+          access,
+          "channel_connection.connected",
+          { type: "channel_connection", id: row.id, name: row.label },
+          where(access),
+        );
+        // The secret is shown here once and never kept: the mock delivers nothing to sign.
+        const result: CreatedChannelConnection = {
+          connection: toChannelConnection(row),
+          agent_channel: toAgentChannel(channel),
+          signing_secret: newChannelSigningSecret(access.workspace.environment),
+        };
+        return created(result);
+      }),
+    ),
+
+    http.post(
+      u("/v1/workspaces/:ws/channel-connections/:channel_connection/events"),
+      route(async ({ request, params }) => {
+        const access = workspaceAccess(request, param(params, "ws"));
+        if (access.kind !== "api_key") {
+          throw new ApiFailure(
+            403,
+            "api_key_required",
+            "Your product tells a custom chat connection what happened, with an API key. The Console only observes.",
+          );
+        }
+        const connection = findConnection(access, params);
+        if (connection.provider !== "custom") {
+          throw new ApiFailure(
+            409,
+            "not_custom_connection",
+            `This connection is told what happens by ${CHANNEL_PROVIDER_NAMES[connection.provider]}, not through this route.`,
+          );
+        }
+        if (connection.status === "disconnected") {
+          throw new ApiFailure(
+            409,
+            "channel_connection_disconnected",
+            "This connection is disconnected. Register the custom chat again first.",
+          );
+        }
+        const event = await body(request, ChannelConnectionEvent);
+        const d = db();
+        const at = now();
+        connection.last_event_at = at;
+        const result: ChannelConnectionEventResult =
+          event.type === "message.created"
+            ? receiveCustomMessage(d, connection, event, at)
+            : changeCustomMessage(d, connection, event, at);
+        return ok(result, { status: 202 });
       }),
     ),
 
@@ -1309,7 +1604,8 @@ export function createChannelHandlers(
         requireRole(access, DEVELOPERS, "disconnect channels");
         const row = findConnection(access, params);
         // Nothing here could revoke its token: kept, still working, for a deployment that can.
-        if (!db().channel_providers.includes(row.provider)) {
+        // A custom chat has no token at a provider: it is simply forgotten.
+        if (isManagedChannelProvider(row.provider) && !db().channel_providers.includes(row.provider)) {
           const name = CHANNEL_PROVIDER_NAMES[row.provider];
           throw new ApiFailure(
             501,
@@ -1412,7 +1708,7 @@ export function createChannelHandlers(
         const connection = findConnection(access, params);
         const json = await body(request, z.unknown());
         const d = db();
-        if (appOf(d, connection)?.agent_id !== agent.id) {
+        if (agentOf(d, connection) !== agent.id) {
           throw new ApiFailure(
             422,
             "not_agents_app",

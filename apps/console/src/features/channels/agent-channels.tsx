@@ -3,6 +3,7 @@ import {
   type Agent,
   type AgentChannel,
   agentChannelDefaults,
+  CHANNEL_PROVIDER_NAMES,
   type ChannelApp,
   type ChannelAppManager,
   type ChannelAppManagerId,
@@ -147,6 +148,18 @@ export function AgentChannels({ org, workspace, agent }: { org: Organization; wo
           channel={channels.data.find((c) => c.connection_id === app.connection_id)}
         />
       ))}
+      {connectionList
+        .filter((c) => c.app_id === null)
+        .map((connection) => (
+          <CustomChatCard
+            key={connection.id}
+            org={org}
+            workspace={workspace}
+            agent={agent}
+            connection={connection}
+            channel={channels.data.find((c) => c.connection_id === connection.id)}
+          />
+        ))}
       <AddToSlack
         org={org}
         workspace={workspace}
@@ -456,6 +469,134 @@ function AppCard({
               toast.success(`Removed ${agent.name} from ${team}`);
             },
             onError: (e) => toastError(e, "Couldn't remove the app"),
+          })
+        }
+      />
+    </Panel>
+  );
+}
+
+/**
+ * A chat of the customer's own product: registered for the agent through the
+ * API (no app, no install), so the Console only shows it and what the agent
+ * does there.
+ */
+function CustomChatCard({
+  org,
+  workspace,
+  agent,
+  connection,
+  channel,
+}: {
+  org: Organization;
+  workspace: Workspace;
+  agent: Agent;
+  connection: ChannelConnection;
+  channel: AgentChannel | undefined;
+}) {
+  const put = usePutAgentChannel(workspace.id, agent.id);
+  const stop = useDeleteAgentChannel(workspace.id, agent.id);
+  const [stopping, setStopping] = useState(false);
+  const mayChange = canChange(org);
+  const team = connection.team.name ?? connection.team.id;
+  const live = connection.status !== "disconnected";
+
+  return (
+    <Panel className="overflow-hidden">
+      <div className="flex items-start gap-3 px-4 py-3.5">
+        <AppIcon icon={CHANNEL_PROVIDER_ICON[connection.provider]} />
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-2">
+            <span className="truncate font-medium">{team}</span>
+            <ConnectionStatusPill status={connection.status} />
+          </p>
+          <p className="truncate text-sm text-muted-foreground">
+            {CHANNEL_PROVIDER_NAMES[connection.provider]}
+            {" · "}
+            <span className="font-medium text-foreground">@{connection.identity.handle}</span>
+            {" · "}
+            <Link
+              to="/$org/w/$ws/channels/$connectionId"
+              params={{ org: org.slug, ws: workspace.id, connectionId: connection.id }}
+              className="text-brand-ink underline-offset-4 hover:underline"
+            >
+              Conversations
+            </Link>
+          </p>
+        </div>
+        {mayChange && live ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label={`Actions for ${team}`}>
+                <EllipsisIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {channel ? (
+                <DropdownMenuItem onSelect={() => setStopping(true)}>
+                  <VolumeXIcon />
+                  Stop answering here
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  onSelect={() =>
+                    put.mutate(
+                      { connectionId: connection.id, ...agentChannelDefaults() },
+                      {
+                        onSuccess: () => toast.success(`${agent.name} answers in ${team} again`),
+                        onError: (e) => toastError(e, "Couldn't turn answering on"),
+                      },
+                    )
+                  }
+                >
+                  <MessagesSquareIcon />
+                  Answer here again
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
+      </div>
+      {!live ? (
+        <p className="border-t px-4 py-4 text-sm text-muted-foreground">
+          Disconnected: it doesn't hear or answer messages in {team}. Your product registers the chat again to reconnect
+          it.
+        </p>
+      ) : !channel ? (
+        <p className="border-t px-4 py-4 text-sm text-muted-foreground">
+          {agent.name} doesn't answer here: messages to @{connection.identity.handle} don't wake it.
+          {mayChange ? " Turn answering on from the menu." : ""}
+        </p>
+      ) : (
+        <div className="border-t">
+          <AgentChannelSettings
+            org={org}
+            workspace={workspace}
+            connection={connection}
+            channel={channel}
+            readOnly={!mayChange}
+          />
+        </div>
+      )}
+      <ConfirmDialog
+        open={stopping}
+        onOpenChange={setStopping}
+        title={`Stop ${agent.name} answering in ${team}?`}
+        description={
+          <p>
+            Messages to @{connection.identity.handle} stop waking it, and its settings here are cleared. The connection
+            stays, so you can turn answering on again.
+          </p>
+        }
+        actionLabel="Stop answering"
+        pending={stop.isPending}
+        onConfirm={() =>
+          stop.mutate(connection.id, {
+            onSuccess: () => {
+              setStopping(false);
+              toast.success(`${agent.name} stopped answering in ${team}`);
+            },
+            onError: (e) => toastError(e, "Couldn't stop it answering"),
           })
         }
       />

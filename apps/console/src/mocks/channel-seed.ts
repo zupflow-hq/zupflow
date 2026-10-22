@@ -134,6 +134,8 @@ export function seedChannels(db: Db, nowMs: number) {
       ...scope,
       provider: "slack" as const,
       app_id: app.id,
+      agent_id: null,
+      delivery_url: null,
       short_id: issueShortId(db.installation_short_ids, scope, rng),
       label: agent.name.slice(0, 40),
       handler: "mention" as const,

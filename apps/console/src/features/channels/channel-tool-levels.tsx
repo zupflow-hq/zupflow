@@ -3,6 +3,7 @@ import {
   CHANNEL_PROVIDERS,
   type ChannelToolLevel,
   type ChannelToolName,
+  isManagedChannelProvider,
   type Organization,
   type ToolLevel,
 } from "@zupflow/sdk";
@@ -21,7 +22,7 @@ const LEVELS: ToolLevel[] = ["allow", "approve", "deny"];
 
 /**
  * The organization's level for each channel tool, beside each app's: what any
- * agent may do in Slack, in every workspace. Unlike an app's suggested
+ * agent may do in a team's chat, in every workspace. Unlike an app's suggested
  * levels, a channel tool's default is Zupflow's and in force until changed.
  */
 export function ChannelToolLevels({ org }: { org: Organization }) {
@@ -33,7 +34,7 @@ export function ChannelToolLevels({ org }: { org: Organization }) {
     <section>
       <SectionHeader
         title="Channel tool permissions"
-        description="What agents may do in Slack, in every workspace. Each agent's channel settings can be stricter, never looser. Sending anywhere but the thread that woke an agent asks first by default, and deleting is blocked."
+        description="What agents may do in their chats, per provider, in every workspace. Each agent's channel settings can be stricter, never looser. Sending anywhere but the thread that woke an agent asks first by default, and deleting is blocked."
       />
       {levels.isError ? (
         <QueryError error={levels.error} onRetry={() => levels.refetch()} what="channel tool permissions" />
@@ -45,7 +46,12 @@ export function ChannelToolLevels({ org }: { org: Organization }) {
               <Panel key={provider}>
                 <div className="flex items-center gap-3 border-b px-4 py-3">
                   <AppIcon icon={CHANNEL_PROVIDER_ICON[provider]} size="sm" />
-                  <p className="font-medium">{CHANNEL_PROVIDER_NAMES[provider]}</p>
+                  <div className="min-w-0">
+                    <p className="font-medium">{CHANNEL_PROVIDER_NAMES[provider]}</p>
+                    {isManagedChannelProvider(provider) ? null : (
+                      <p className="text-xs text-muted-foreground">Chats your product registers through the API.</p>
+                    )}
+                  </div>
                 </div>
                 {levels.isPending ? (
                   <RowsSkeleton rows={4} columns={[45, 20]} />

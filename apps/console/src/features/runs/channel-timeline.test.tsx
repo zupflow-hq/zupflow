@@ -32,6 +32,7 @@ const connection: ChannelConnection = {
   team: { id: "T0HARB0R9Z", name: "Harbor", enterprise_id: null },
   identity: { external_id: "U0AGENT01", handle: "support-agent" },
   granted_scopes: [],
+  delivery_url: null,
   connected_at: at(0),
   last_event_at: at(0),
   created_at: at(0),

@@ -4840,6 +4840,52 @@ describe("channels", () => {
     expect(acmeRuns.length).toBeGreaterThan(0);
     expect(acmeRuns.some((r) => messages.some((m) => m.id === r.channel?.origin_message_id))).toBe(false);
   });
+
+  it("registers a custom chat with a short ID from the pool, keeps no secret, and disconnects it with its agent", async () => {
+    const workspace = sandbox();
+    const agent = await owner.agents.create(workspace.id, { name: "Chat helper", description: "", instructions: "" });
+    const made = await owner.channelConnections.create(workspace.id, {
+      provider: "custom",
+      agent_id: agent.id,
+      delivery_url: "https://chat.northwind.example/zupflow",
+      team: { id: "nw-chat" },
+      identity: { external_id: "u-helper", handle: "helper" },
+    });
+    const scope = { organization_id: workspace.organization_id, workspace_id: workspace.id };
+    expect(db().installation_short_ids).toContainEqual({ ...scope, short_id: made.connection.short_id });
+    // The secret is shown once and kept nowhere: not in the connection, the audit log or an idempotency record.
+    expect(JSON.stringify(db())).not.toContain(made.signing_secret);
+    const row = must(db().channel_connections.find((c) => c.id === made.connection.id));
+    expect(row).toMatchObject({ ...scope, provider: "custom", app_id: null, agent_id: agent.id });
+
+    // Its agent removed, the connection is disconnected, its history kept.
+    const key = await owner.apiKeys.create(workspace.organization_id, { name: "Chat", environment: "sandbox" });
+    const byKey = createClient(createHttpTransport({ baseUrl: API, getToken: async () => key.secret }));
+    await byKey.channelConnections.sendEvent(workspace.id, made.connection.id, {
+      type: "message.created",
+      event_id: "ev-1",
+      conversation: { id: "dm-ana", kind: "dm" },
+      message: { id: "m-1", text: "Hello", sent_at: new Date().toISOString() },
+      sender: { id: "u-ana", name: "Ana Souza" },
+      mentions_agent: false,
+    });
+    await owner.agents.delete(workspace.id, agent.id);
+    expect((await owner.channelConnections.get(workspace.id, made.connection.id)).status).toBe("disconnected");
+    expect(db().channel_messages.filter((m) => m.connection_id === made.connection.id)).toHaveLength(1);
+    expect(db().agent_channels.some((c) => c.connection_id === made.connection.id)).toBe(false);
+    expect(
+      (
+        await failure(
+          byKey.channelConnections.sendEvent(workspace.id, made.connection.id, {
+            type: "message.deleted",
+            event_id: "ev-2",
+            conversation: { id: "dm-ana" },
+            message: { id: "m-1" },
+          }),
+        )
+      ).code,
+    ).toBe("channel_connection_disconnected");
+  });
 });
 
 describe("memory in runs", () => {
