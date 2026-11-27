@@ -448,12 +448,13 @@ impl Server {
             connect: Arc::new(zupflow_sqlite::SqliteConnectStore::new(database.clone())),
             channels: Arc::new(zupflow_sqlite::SqliteChannelStore::new(database.clone())),
             // Slack by fixed rules: the scripted provisioner and the fake provider, which call no one.
-            channel_providers: zupflow_core::channels::registry::ChannelProviders::none().with(
-                Arc::new(zupflow_basic::scripted_channel_provisioner::ScriptedChannelProvisioner::default()),
-                Arc::new(zupflow_channels::fake::FakeChannelProvider::default()),
-            )
-            // Custom chats need nothing of the deployment: always served.
-            .with_unmanaged(Arc::new(zupflow_channels::custom::CustomChannelProvider)),
+            channel_providers: zupflow_core::channels::registry::ChannelProviders::none()
+                .with(
+                    Arc::new(zupflow_basic::scripted_channel_provisioner::ScriptedChannelProvisioner::default()),
+                    Arc::new(zupflow_channels::fake::FakeChannelProvider::default()),
+                )
+                // Custom chats need nothing of the deployment: always served.
+                .with_unmanaged(Arc::new(zupflow_channels::custom::CustomChannelProvider)),
             jobs: Arc::new(zupflow_sqlite::SqliteJobQueue::new(database.clone())),
             tools: Arc::new(zupflow_sqlite::SqliteToolRegistry::new(database.clone())),
             cache: Arc::new(zupflow_basic::memory_cache::MemoryCache::default()),
