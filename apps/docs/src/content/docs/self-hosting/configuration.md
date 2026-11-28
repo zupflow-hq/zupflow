@@ -21,6 +21,7 @@ The server reads only environment variables. An invalid, empty or non-UTF-8 valu
 | `ZUPFLOW_OIDC_AUDIENCE` | with `oidc` | The Console's client ID. |
 | `ZUPFLOW_OIDC_JWKS_URL` | discovery | The provider's keys, to skip discovery. |
 | `ZUPFLOW_MODEL_PROVIDER` | none | `providers` to reach OpenAI, Anthropic and OpenRouter; `scripted` for local work only. Unset, runs fail `model_unavailable`. |
+| `ZUPFLOW_MAX_TURNS` | `10` | The most turns a run takes before it fails `too_many_turns`, from 1 to 500. Raise it for agents that do long work through tools. Unlike the others, a value that isn't such a number is ignored and the default is used. |
 
 `ZUPFLOW_MODELS` and `ZUPFLOW_API_KEY_HASH_KEY` are retired: set, they stop startup with a message naming the replacement.
 

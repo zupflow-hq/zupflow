@@ -131,8 +131,25 @@ const PARKING: Duration = Duration::from_secs(2);
 fn limits() -> Limits {
     Limits {
         lease_ms: u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX),
+        max_turns: max_turns(),
         ..Limits::default()
     }
+}
+
+/// `ZUPFLOW_MAX_TURNS`: the most turns a run takes before it fails as
+/// `too_many_turns`, from 1 to 500. Unset, or not such a number, it is the
+/// default (10). Long work through tools, like editing a video, takes more
+/// turns than a chat answer does; a deployment that runs such agents raises it.
+/// Read once: it is the same for every run of this process.
+fn max_turns() -> u32 {
+    static MAX_TURNS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_TURNS.get_or_init(|| max_turns_from(std::env::var("ZUPFLOW_MAX_TURNS").ok().as_deref()))
+}
+
+fn max_turns_from(set: Option<&str>) -> u32 {
+    set.and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|turns| (1..=500).contains(turns))
+        .unwrap_or(Limits::default().max_turns)
 }
 
 /// Announces appended events on the workspace's and its environment's
@@ -1947,5 +1964,20 @@ pub async fn run_worker(state: AppState) {
         if !work_once(&state).await {
             tokio::time::sleep(IDLE).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod max_turns_tests {
+    use super::max_turns_from;
+
+    #[test]
+    fn the_turn_limit_is_the_default_unless_set_to_a_number_in_range() {
+        assert_eq!(max_turns_from(None), 10);
+        assert_eq!(max_turns_from(Some("60")), 60);
+        assert_eq!(max_turns_from(Some(" 500 ")), 500);
+        assert_eq!(max_turns_from(Some("0")), 10);
+        assert_eq!(max_turns_from(Some("501")), 10);
+        assert_eq!(max_turns_from(Some("many")), 10);
     }
 }
