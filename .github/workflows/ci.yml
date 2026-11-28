@@ -50,14 +50,23 @@ jobs:
               exit 1
             fi
           done
-          # The faked model providers are for tests: only dev-dependencies turn them on,
-          # in the server's tree or any workspace crate's.
-          for tree in "-p zupflow-server" "--workspace"; do
-            if cargo tree $tree -e normal,build,features --locked | grep -F 'feature "fake"'; then
-              echo "cargo tree $tree has zupflow-providers' test-only fake feature" >&2
-              exit 1
-            fi
-          done
+          # The fakes are for tests. The product itself builds none of them.
+          if cargo tree -p zupflow-server -e normal,build,features --locked | grep -F 'feature "fake"'; then
+            echo "cargo tree -p zupflow-server has a test-only fake feature" >&2
+            exit 1
+          fi
+          # The faked model providers and the faked Slack are turned on only by
+          # dev-dependencies, in any workspace crate's tree. The fake chat
+          # (zupflow-channels) is also built by the development-only contract
+          # server, and by nothing else.
+          if cargo tree --workspace -e normal,build,features --locked | grep -E 'zupflow-(providers|slack) feature "fake"'; then
+            echo "cargo tree --workspace has a test-only fake feature outside dev-dependencies" >&2
+            exit 1
+          fi
+          if cargo tree --workspace -e normal,build,features --locked -i zupflow-channels | grep -A1 -F 'zupflow-channels feature "fake"' | grep -E '^[^a-z]*zupflow-' | grep -v -E 'zupflow-(channels|contract) '; then
+            echo "something other than the contract server builds the fake chat" >&2
+            exit 1
+          fi
       - run: pnpm check
       # The shared contract suite against the backend, on a fixture of its own.
       - run: pnpm contract:backend
