@@ -92,6 +92,10 @@ Before a call is sent, the driver reads the installation, the grant and the tool
 
 Each decision is recorded with the policy's name, the mode in force and the rule that made it.
 
+## Who is calling
+
+Every request of a tool call carries two headers besides the installation's credential: `Zupflow-Agent`, the ID of the agent the call is made for, and `Zupflow-Run`, the ID of the run it is made in. Several agents may be granted one installation and so share one credential; these headers let the app's server tell them apart, to keep its own record of who did what or to meter each agent. They identify, and prove nothing: the credential is what shows a call is the installation's. Listing a server's tools is no agent's doing and carries neither header.
+
 ## The tools a run offers
 
 Tools are offered to the model as `<app_key>_<short_id>_<tool_name>`, one per granted tool of each installation. The list is read **once per run**, at its first model attempt, and frozen: every later attempt offers the same tools with the same descriptions. A grant edited or a tool removed mid-run never changes the list; a call to a tool that's no longer allowed is refused when it's decided or sent, with a fixed message, and a tool granted since waits for the next run.

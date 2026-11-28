@@ -204,17 +204,27 @@ pub trait ToolPort: Send + Sync {
     ) -> Result<Self::Reach, Unreachable>;
 
     /// Sends one `tools/call` under its original MCP name, with the
-    /// installation's credential added last. A `401` allows one refresh and
-    /// one replay (decision 0042); nothing else is replayed.
+    /// installation's credential added last, and tells the server which
+    /// agent is calling and in which run. A `401` allows one refresh and one
+    /// replay (decision 0042); nothing else is replayed.
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         organization_id: OrganizationId,
         workspace_id: WorkspaceId,
         installation_id: InstallationId,
         reach: Self::Reach,
+        caller: Caller,
         tool: &str,
         arguments: &Map<String, Value>,
     ) -> SendOutcome;
+}
+
+/// The agent a call is made for, and the run it is made in.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller {
+    pub agent_id: AgentId,
+    pub run_id: RunId,
 }
 
 /// The MCP path: [`mcp_access`] over the server's `OutboundHttp`.
@@ -247,15 +257,21 @@ impl ToolPort for McpTools<'_> {
         workspace_id: WorkspaceId,
         installation_id: InstallationId,
         reach: Self::Reach,
+        caller: Caller,
         tool: &str,
         arguments: &Map<String, Value>,
     ) -> SendOutcome {
+        let (agent, run) = (caller.agent_id.to_string(), caller.run_id.to_string());
         let answer = mcp_access::call_tool(
             self.state,
             organization_id,
             workspace_id,
             installation_id,
             reach,
+            zupflow_mcp::Caller {
+                agent: &agent,
+                run: &run,
+            },
             tool,
             arguments,
         )
@@ -499,6 +515,10 @@ impl<P: ToolPort> Driver<'_, P> {
                                     self.workspace_id,
                                     send.installation_id,
                                     opened,
+                                    Caller {
+                                        agent_id: self.agent_id,
+                                        run_id: self.run_id,
+                                    },
                                     &send.tool,
                                     &send.arguments,
                                 )

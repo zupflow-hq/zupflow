@@ -247,12 +247,14 @@ async fn after_unauthorized(
 }
 
 /// Only a 401 proves the tool did not execute. No other result is replayed.
+#[allow(clippy::too_many_arguments)]
 pub async fn call_tool(
     state: &AppState,
     organization_id: OrganizationId,
     workspace_id: WorkspaceId,
     installation_id: zupflow_core::ids::InstallationId,
     reach: Reach,
+    caller: zupflow_mcp::Caller<'_>,
     name: &str,
     arguments: &serde_json::Map<String, Value>,
 ) -> Result<zupflow_mcp::ToolResult, zupflow_mcp::CallError> {
@@ -261,6 +263,7 @@ pub async fn call_tool(
         state.outbound.as_ref(),
         &reach.server_url,
         Some(reach.credential()),
+        caller,
         name,
         arguments,
         zupflow_core::outbound::Limits::default(),
@@ -282,6 +285,7 @@ pub async fn call_tool(
         state.outbound.as_ref(),
         &renewed.server_url,
         Some(renewed.credential()),
+        caller,
         name,
         arguments,
         zupflow_core::outbound::Limits::default(),

@@ -667,6 +667,10 @@ async fn reads_a_competing_refresh_again_at_each_credential_boundary() {
                 ws,
                 installation,
                 reach,
+                zupflow_mcp::Caller {
+                    agent: "agt_test",
+                    run: "run_test",
+                },
                 "list_issues",
                 &serde_json::Map::new(),
             )

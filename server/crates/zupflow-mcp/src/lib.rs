@@ -97,11 +97,30 @@ impl std::fmt::Debug for McpCredential<'_> {
     }
 }
 
+/// Who is calling a tool: the agent, and the run it is calling in, by their
+/// IDs. A server that many agents reach through one installation, with one
+/// credential, can tell them apart by this and keep its own record of who did
+/// what. It travels in the `Zupflow-Agent` and `Zupflow-Run` headers of every
+/// request of the call's session, and says nothing a server may trust beyond
+/// that: the credential is what proves the call is the installation's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller<'a> {
+    pub agent: &'a str,
+    pub run: &'a str,
+}
+
+/// The header an agent's ID travels in on a tool call.
+pub const AGENT_HEADER: &str = "Zupflow-Agent";
+/// The header a run's ID travels in on a tool call.
+pub const RUN_HEADER: &str = "Zupflow-Run";
+
 /// A session with one server, as far as listing goes.
 struct Session<'a> {
     http: &'a dyn OutboundHttp,
     url: &'a str,
     credential: Option<McpCredential<'a>>,
+    /// Set for a tool call; a listing is nobody's.
+    caller: Option<Caller<'a>>,
     id: Option<String>,
     protocol_version: Option<String>,
     next_request: u64,
@@ -118,6 +137,7 @@ pub async fn list_tools(
         http,
         url,
         credential,
+        caller: None,
         id: None,
         protocol_version: None,
         next_request: 1,
@@ -198,11 +218,13 @@ pub struct ToolResult {
 }
 
 /// Calls `name` with `arguments` on the server at `url`, in a session of its
-/// own, through the outbound path with the credential injected last.
+/// own, through the outbound path with the credential injected last. The
+/// server is told who is calling ([`Caller`]).
 pub async fn call_tool(
     http: &dyn OutboundHttp,
     url: &str,
     credential: Option<McpCredential<'_>>,
+    caller: Caller<'_>,
     name: &str,
     arguments: &Map<String, Value>,
     limits: Limits,
@@ -211,6 +233,7 @@ pub async fn call_tool(
         http,
         url,
         credential,
+        caller: Some(caller),
         id: None,
         protocol_version: None,
         next_request: 1,
@@ -335,6 +358,10 @@ impl Session<'_> {
         }
         if let Some(version) = &self.protocol_version {
             headers.push(("MCP-Protocol-Version".to_owned(), version.clone()));
+        }
+        if let Some(caller) = self.caller {
+            headers.push((AGENT_HEADER.to_owned(), caller.agent.to_owned()));
+            headers.push((RUN_HEADER.to_owned(), caller.run.to_owned()));
         }
         let request = OutboundRequest {
             method: Method::Post,
@@ -919,6 +946,10 @@ mod tests {
             server,
             "https://tools.example/mcp",
             Some(TOKEN),
+            Caller {
+                agent: "agt_one",
+                run: "run_one",
+            },
             "echo",
             &arguments,
             Limits::default(),
@@ -962,6 +993,14 @@ mod tests {
         assert!(
             sent.iter()
                 .all(|sent| sent.credential == Some(("Authorization".to_owned(), "Bearer secret-token".to_owned())))
+        );
+        assert!(
+            sent.iter().all(|sent| {
+                sent.headers
+                    .contains(&("Zupflow-Agent".to_owned(), "agt_one".to_owned()))
+                    && sent.headers.contains(&("Zupflow-Run".to_owned(), "run_one".to_owned()))
+            }),
+            "the server is told which agent is calling, and in which run"
         );
 
         let failed = Server::new(vec![
