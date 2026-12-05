@@ -371,6 +371,35 @@ pub enum UnansweredWhy {
 /// The failure code of a turn the provider refused or answered unusably.
 pub const MODEL_FAILED: &str = "model_failed";
 
+/// The failure code of a turn the provider refused with a key it accepts:
+/// the model isn't available to the account or in its region, or the
+/// provider flagged the conversation.
+pub const MODEL_REFUSED: &str = "model_refused";
+
+/// The failure code of a turn the provider wouldn't answer because the
+/// account behind the connection's key has nothing left to spend.
+pub const MODEL_OUT_OF_CREDITS: &str = "model_out_of_credits";
+
+/// The failure code of a run nothing can take forward any more.
+pub const RUN_UNAVAILABLE: &str = "run_unavailable";
+
+/// Every code a run fails with: the contract's `RunErrorCode`, which a test
+/// holds this to. A failure of a run is made with one of these constants,
+/// here and in the driver; a new one is added to both lists.
+pub const RUN_FAILURE_CODES: [&str; 11] = [
+    TOO_MANY_TURNS,
+    TOKEN_LIMIT,
+    EMPTY_OUTPUT,
+    MODEL_OUT_OF_CREDITS,
+    MODEL_KEY_INVALID,
+    MODEL_REFUSED,
+    MODEL_UNAVAILABLE,
+    MODEL_FAILED,
+    RECONNECT_REQUIRED,
+    SESSION_REMOVED,
+    RUN_UNAVAILABLE,
+];
+
 /// The failure code of a run that took as many turns as it may.
 pub const TOO_MANY_TURNS: &str = "too_many_turns";
 
@@ -1818,7 +1847,7 @@ impl Worker<'_> {
                         "The model provider's key was replaced on every try while the run waited. Start it again.",
                     ),
                     UnansweredWhy::Internal => (
-                        "run_unavailable",
+                        RUN_UNAVAILABLE,
                         "The model provider's key couldn't be read on any try. Start the run again.",
                     ),
                 };
@@ -2626,7 +2655,7 @@ pub fn fail_abandoned(
         },
         Operation::FailAbandoned(FailAbandoned {
             request_id,
-            error: Failure::new("run_unavailable", "The run couldn't continue. Start it again."),
+            error: Failure::new(RUN_UNAVAILABLE, "The run couldn't continue. Start it again."),
             closing: closing(snapshot, "run_failed", "The run ended before this call was made."),
             abandons: prepared_attempt(snapshot),
         }),

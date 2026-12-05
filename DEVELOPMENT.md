@@ -337,9 +337,13 @@ nowhere:
 - `401` marks the connection `invalid_key` and fails the run
   `model_key_invalid`, unless the key was replaced while the turn was in
   flight: then the next attempt takes the new one.
-- `402` and `403` fail the run `model_failed`, saying the account is out of
-  credits or the provider refused the request (a region, a permission, a
-  moderation flag), and mark nothing.
+- `402` fails the run `model_out_of_credits`: the account behind the key has
+  nothing left to spend. The connection reads `out_of_credits` until the
+  provider answers again; runs are still tried, and the first answer makes
+  it `active`.
+- `403` fails the run `model_refused`: the provider refused the request with
+  a key it accepts (a region, a permission, a moderation flag). Nothing is
+  marked.
 - `404`, or OpenRouter's `400` naming the model not a valid model ID, marks
   the model `unavailable` (an answer marks it `available` again) and fails
   the run `model_unavailable`.

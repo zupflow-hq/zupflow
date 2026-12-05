@@ -70,3 +70,39 @@ fn subscribes_to_exactly_the_contract_event_types() {
     let ours: Vec<&str> = WebhookEventType::ALL.iter().map(|kind| kind.as_str()).collect();
     assert_eq!(ours, contract, "the same types, in the contract's order");
 }
+
+/// Every code a run fails with is one the contract lists (`RunErrorCode`),
+/// and the contract lists no code a run never fails with: a product branches
+/// on them, so a code added here without its line there fails this.
+#[test]
+fn fails_runs_only_with_the_codes_the_contract_lists() {
+    use zupflow_core::runs::reducer::RUN_FAILURE_CODES;
+
+    let doc = openapi();
+    let contract: BTreeSet<&str> = doc["components"]["schemas"]["RunErrorCode"]["enum"]
+        .as_array()
+        .expect("RunErrorCode lists the codes")
+        .iter()
+        .map(|code| code.as_str().expect("a code is a string"))
+        .collect();
+    let ours: BTreeSet<&str> = RUN_FAILURE_CODES.into_iter().collect();
+    assert_eq!(ours.len(), RUN_FAILURE_CODES.len(), "a code listed twice");
+    assert_eq!(ours, contract);
+    // And none is written out where a run is failed: the reducer and the
+    // driver name each by its constant, so the list above is what they use.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for source in ["zupflow-core/src/runs/reducer.rs", "zupflow-server/src/run_engine.rs"] {
+        let text = std::fs::read_to_string(root.join(source)).expect("the engine's source");
+        // Its own tests, and the list itself, aside.
+        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for failure in RUN_FAILURE_CODES {
+            let literal = format!("\"{failure}\"");
+            let written = code.matches(&literal).count();
+            let declared = code.matches(&format!("= {literal};")).count();
+            assert_eq!(
+                written, declared,
+                "{source} writes {literal} out instead of naming its constant"
+            );
+        }
+    }
+}

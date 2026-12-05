@@ -6,8 +6,9 @@
 //! the provider's faults as the plan says: a key refused (`401`) mid-run
 //! fails it `model_key_invalid` and marks the connection, unless the key was
 //! replaced meanwhile; a model gone upstream fails it `model_unavailable`
-//! and marks the model; `402` and `403` fail it `model_failed` and mark
-//! nothing; `429` and `5xx` are tried again through the job's attempts,
+//! and marks the model; `403` fails it `model_refused` and marks nothing;
+//! `402` fails it `model_out_of_credits` and the connection says so until the
+//! provider answers again; `429` and `5xx` are tried again through the job's attempts,
 //! until they run out, and a timeout once.
 
 #![allow(clippy::unwrap_used)]
@@ -498,36 +499,93 @@ async fn fails_a_turn_the_provider_refuses_without_trying_again() {
 }
 
 #[tokio::test]
-async fn fails_a_turn_refused_as_forbidden_or_unpaid_without_marking_the_key() {
-    for (fault, says) in [
-        (403, "OpenRouter refused this request with OpenRouter's key"),
-        (402, "The OpenRouter account behind OpenRouter's key is out of credits"),
-    ] {
-        let setup = setup().await;
-        let (connection, model) = setup
-            .route(
-                ProviderKind::OpenRouter,
-                "sk-or-0123456789abcdefWXYZ",
-                served(ProviderKind::OpenRouter),
-            )
-            .await;
-        setup.server.models.fail_next(&[Fault::Status(fault)]);
-        let run = setup.start("hello").await;
-        setup.work().await;
-        let failed = setup.get(run).await;
-        assert_eq!(error_code(&failed), "model_failed", "{fault}: {failed}");
-        assert!(
-            failed["error"]["message"].as_str().unwrap().starts_with(says),
-            "{failed}"
-        );
-        assert_eq!(setup.server.models.turns().len(), 1, "{fault} isn't tried again");
-        // The key and the model are as they were: the next run goes through.
-        assert_eq!(setup.connection(&connection).await["status"], "active");
-        assert_eq!(setup.model(&model).await["status"], "available");
-        let next = setup.start("hello").await;
-        setup.work().await;
-        assert_eq!(setup.get(next).await["status"], "completed", "{fault}");
-    }
+async fn fails_a_turn_refused_as_forbidden_with_its_own_code_and_marks_nothing() {
+    let setup = setup().await;
+    let (connection, model) = setup
+        .route(
+            ProviderKind::OpenRouter,
+            "sk-or-0123456789abcdefWXYZ",
+            served(ProviderKind::OpenRouter),
+        )
+        .await;
+    setup.server.models.fail_next(&[Fault::Status(403)]);
+    let run = setup.start("hello").await;
+    setup.work().await;
+    let failed = setup.get(run).await;
+    assert_eq!(error_code(&failed), "model_refused", "{failed}");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("OpenRouter refused this request with OpenRouter's key"),
+        "{failed}"
+    );
+    assert_eq!(setup.server.models.turns().len(), 1, "a refusal isn't tried again");
+    // The key and the model are as they were: the next run goes through.
+    assert_eq!(setup.connection(&connection).await["status"], "active");
+    assert_eq!(setup.model(&model).await["status"], "available");
+    let next = setup.start("hello").await;
+    setup.work().await;
+    assert_eq!(setup.get(next).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn says_a_provider_account_is_out_of_credits_until_it_answers_again() {
+    let setup = setup().await;
+    let (connection, model) = setup
+        .route(
+            ProviderKind::OpenRouter,
+            "sk-or-0123456789abcdefWXYZ",
+            served(ProviderKind::OpenRouter),
+        )
+        .await;
+    setup.server.models.fail_next(&[Fault::Status(402), Fault::Status(402)]);
+    let run = setup.start("hello").await;
+    setup.work().await;
+    let failed = setup.get(run).await;
+    // Its own code: what failed is the account behind the key, not the run.
+    assert_eq!(error_code(&failed), "model_out_of_credits", "{failed}");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The OpenRouter account behind OpenRouter's key is out of credits"),
+        "{failed}"
+    );
+    assert_eq!(
+        setup.server.models.turns().len(),
+        1,
+        "an empty account isn't tried again"
+    );
+    assert_eq!(
+        failed["usage"]["input_tokens"], 0,
+        "nothing was answered, so nothing is counted"
+    );
+    // The connection says so, without a person's change: its key and its
+    // models are as they were.
+    let marked = setup.connection(&connection).await;
+    assert_eq!(marked["status"], "out_of_credits", "{marked}");
+    assert_eq!(marked["api_key"]["set"], true);
+    assert_eq!(setup.model(&model).await["status"], "available");
+    // Runs are still tried: the account may have been topped up. While it
+    // hasn't, each fails the same way and the connection stays as it is.
+    let again = setup.start("hello").await;
+    setup.work().await;
+    assert_eq!(error_code(&setup.get(again).await), "model_out_of_credits");
+    assert_eq!(setup.connection(&connection).await["status"], "out_of_credits");
+    assert_eq!(
+        setup.connection(&connection).await["updated_at"],
+        marked["updated_at"],
+        "what the provider said is no change of anyone's"
+    );
+    // The first answer makes it active again.
+    let next = setup.start("hello").await;
+    setup.work().await;
+    assert_eq!(setup.get(next).await["status"], "completed");
+    assert_eq!(setup.connection(&connection).await["status"], "active");
+    // Another connection of the organization never changed.
+    let (_, default) = setup.default_route().await;
+    assert_eq!(setup.connection(&default).await["status"], "active");
 }
 
 #[tokio::test]

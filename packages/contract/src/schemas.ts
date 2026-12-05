@@ -1059,8 +1059,15 @@ export const MODEL_PROVIDERS: Record<ModelProviderKind, ModelProviderInfo> = {
   openrouter: { name: "OpenRouter", routes_to_others: true, keys_url: "https://openrouter.ai/settings/keys" },
 };
 
-/** `invalid_key`: the provider refused the key; replace it to use the connection's models again. */
-export const ModelConnectionStatus = z.enum(["active", "invalid_key"]);
+/**
+ * `invalid_key`: the provider refused the key; replace it to use the
+ * connection's models again. `out_of_credits`: the provider answered that
+ * the account behind the key has nothing left to spend; runs on its models
+ * fail `model_out_of_credits` until the account is topped up with the
+ * provider. Runs are still tried, and the first answer sets the connection
+ * `active` again, as replacing the key does.
+ */
+export const ModelConnectionStatus = z.enum(["active", "invalid_key", "out_of_credits"]);
 export type ModelConnectionStatus = z.infer<typeof ModelConnectionStatus>;
 
 /**
@@ -2350,10 +2357,53 @@ export const ModelAttempt = named(
 export type ModelAttempt = z.infer<typeof ModelAttempt>;
 
 /**
- * Why a run failed, by stable `code`. Among them: `empty_output`, a channel
- * run that ended with no answer twice and never called `stay_silent`; and
- * `channel_session_removed`, a channel run that used its session's memory
- * when the session went with its agent's channel, connection or app.
+ * Every code a run fails with today, each with what it means. They fall in
+ * three groups, which is what a product deciding what a failed run means to
+ * its own users usually needs:
+ *
+ * The agent's own work: the run did what it was asked and didn't finish.
+ * - `too_many_turns`: it took as many turns as it may without a final answer.
+ * - `token_limit`: its answers took as many tokens as it may, in one of its three counts.
+ * - `empty_output`: a channel run ended with no answer twice and never called `stay_silent`.
+ *
+ * The model provider: the request never got a usable answer.
+ * - `model_out_of_credits`: the provider's account behind the connection's key has nothing left to spend.
+ * - `model_key_invalid`: the provider refused the connection's key.
+ * - `model_refused`: the provider refused this request with a key it accepts: the model isn't available to
+ *   the account or in its region, or the provider flagged the conversation.
+ * - `model_unavailable`: the model or its connection was removed, the provider no longer serves the model,
+ *   or it gave no answer on any try.
+ * - `model_failed`: any other failure of the provider's, an answer no turn can be made of, or a turn that
+ *   timed out twice.
+ *
+ * What the run depends on.
+ * - `installation_reconnect_required`: an installation's credential stopped working mid-run.
+ * - `channel_session_removed`: a channel run used its session's memory when the session went with its
+ *   agent's channel, connection or app.
+ * - `run_unavailable`: nothing could take the run forward any more.
+ */
+export const RUN_ERROR_CODES = [
+  "too_many_turns",
+  "token_limit",
+  "empty_output",
+  "model_out_of_credits",
+  "model_key_invalid",
+  "model_refused",
+  "model_unavailable",
+  "model_failed",
+  "installation_reconnect_required",
+  "channel_session_removed",
+  "run_unavailable",
+] as const;
+export const RunErrorCode = named("RunErrorCode", z.enum(RUN_ERROR_CODES));
+export type RunErrorCode = z.infer<typeof RunErrorCode>;
+
+/**
+ * Why a run failed, or a call. `code` is stable: branch on it, never on
+ * `message`. A run's is one of `RunErrorCode` today; it stays a string so
+ * that a code added later is read by a client built before it, which should
+ * treat one it doesn't know as it treats `model_failed`. A call's codes are
+ * its own (`tool_refused`, `tool_error`, `tool_changed` and the like).
  */
 export const RunError = named("RunError", z.object({ code: z.string(), message: z.string() }));
 export type RunError = z.infer<typeof RunError>;

@@ -22,6 +22,9 @@ pub struct ModelReach {
     /// What people call the connection, for a run's failure.
     pub label: String,
     pub key: ProviderKey,
+    /// Whether the provider last said the account behind the key has
+    /// nothing left to spend: an answer now says otherwise.
+    pub out_of_credits: bool,
 }
 
 /// Why a connection's key can't be opened for this turn.
@@ -89,6 +92,7 @@ pub async fn open(
     let key = ProviderKey::from_bytes(opened.expose()).ok_or(Unopened::Unavailable("key_unreadable"))?;
     Ok(ModelReach {
         kind: connection.kind,
+        out_of_credits: connection.status == zupflow_core::model_store::ConnectionStatus::OutOfCredits,
         label: connection.label,
         key,
     })

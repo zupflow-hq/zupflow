@@ -38,11 +38,14 @@ const PROVIDER_BLURB: Record<ModelProviderKind, string> = {
 };
 
 export function ConnectionStatusPill({ connection }: { connection: Pick<ModelConnection, "status"> }) {
-  return connection.status === "active" ? (
-    <StatusPill tone="success">Active</StatusPill>
-  ) : (
-    <StatusPill tone="danger">Key refused</StatusPill>
-  );
+  switch (connection.status) {
+    case "active":
+      return <StatusPill tone="success">Active</StatusPill>;
+    case "out_of_credits":
+      return <StatusPill tone="danger">Out of credits</StatusPill>;
+    case "invalid_key":
+      return <StatusPill tone="danger">Key refused</StatusPill>;
+  }
 }
 
 const apiKey = z

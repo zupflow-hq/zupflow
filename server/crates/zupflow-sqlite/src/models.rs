@@ -71,7 +71,9 @@ fn read(error: impl std::fmt::Display) -> ModelStoreError {
 macro_rules! connection_select {
     () => {
         "SELECT c.id, c.organization_id, c.environment, c.kind, c.label, c.key_version, c.key_last4, \
-         c.key_updated_at, c.status, c.created_at, c.updated_at, \
+         c.key_updated_at, \
+         CASE WHEN c.status = 'active' AND c.out_of_credits_at IS NOT NULL THEN 'out_of_credits' \
+              ELSE c.status END AS status, c.created_at, c.updated_at, \
          (SELECT count(*) FROM models m \
           WHERE m.organization_id = ?1 AND m.environment = c.environment AND m.connection_id = c.id) AS model_count \
          FROM model_connections c WHERE c.organization_id = ?1"
@@ -701,7 +703,7 @@ impl ModelStore for SqliteModelStore {
         .map_err(failed("replace_key"))?;
         sqlx::query(
             "UPDATE model_connections SET key_version = ?, key_last4 = ?, key_updated_at = ?, status = 'active', \
-             updated_at = ? WHERE organization_id = ? AND environment = ? AND id = ?",
+             out_of_credits_at = NULL, updated_at = ? WHERE organization_id = ? AND environment = ? AND id = ?",
         )
         .bind(i64::from(next))
         .bind(last4(&replacement.key)?)
@@ -743,6 +745,34 @@ impl ModelStore for SqliteModelStore {
         .execute(self.database.pool())
         .await
         .map_err(failed("mark_key_refused"))?;
+        Ok(())
+    }
+
+    async fn record_account_state(
+        &self,
+        organization_id: OrganizationId,
+        environment: Environment,
+        connection_id: ModelConnectionId,
+        key_version: u32,
+        out_of_credits: bool,
+        now: Timestamp,
+    ) -> Result<(), ModelStoreError> {
+        // Only a change writes, and only for the key the provider spoke of.
+        // `updated_at` stays, as for a refused key.
+        sqlx::query(
+            "UPDATE model_connections SET out_of_credits_at = CASE WHEN ?1 THEN ?2 ELSE NULL END \
+             WHERE organization_id = ?3 AND environment = ?4 AND id = ?5 AND key_version = ?6 \
+             AND (out_of_credits_at IS NULL) = ?1",
+        )
+        .bind(out_of_credits)
+        .bind(now.millis())
+        .bind(organization_id.uuid())
+        .bind(environment.as_str())
+        .bind(connection_id.uuid())
+        .bind(i64::from(key_version))
+        .execute(self.database.pool())
+        .await
+        .map_err(failed("record_account_state"))?;
         Ok(())
     }
 
@@ -1181,7 +1211,9 @@ impl ModelStore for SqliteModelStore {
                 ConnectionStatus::InvalidKey => RouteState::KeyInvalid {
                     connection_label: row.try_get("label").map_err(read)?,
                 },
-                ConnectionStatus::Active => RouteState::Usable {
+                // The raw column: only a refused key is kept there. An
+                // account out of credits is still asked.
+                ConnectionStatus::Active | ConnectionStatus::OutOfCredits => RouteState::Usable {
                     key_version: version(row.try_get("key_version").map_err(read)?)?,
                 },
             },

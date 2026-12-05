@@ -82,6 +82,29 @@ const { items } = await zupflow.runs.attempts(workspaceId, run.id);
 
 Each attempt is one request to the model, with the provider's count for its answer. A turn is asked again, as its next attempt, when the provider gives no answer, so a turn can have several; at most one is `committed`. The attempts' usage sums to the run's. Use them when what a request costs depends on the request itself, such as a rate that changes with the size of the prompt.
 
+## When a run fails
+
+A failed run's `error` has a stable `code` and a message for a developer. Branch on the code. They fall in three groups, which is usually what decides what a failure means to your own users:
+
+| `error.code` | Why |
+| --- | --- |
+| **The agent's own work** | |
+| `too_many_turns` | It took as many turns as it may without a final answer. |
+| `token_limit` | Its answers took as many tokens as it may, in one of its three counts. |
+| `empty_output` | A channel run ended with no answer twice and never said why it stayed silent. |
+| **The model provider** | |
+| `model_out_of_credits` | The provider's account behind the connection's key has nothing left to spend. The [connection](/concepts/model-providers/) reads `out_of_credits` until the provider answers again. |
+| `model_key_invalid` | The provider refused the connection's key. The connection reads `invalid_key` until the key is replaced. |
+| `model_refused` | The provider refused this request with a key it accepts: the model isn't available to the account or in its region, or the provider flagged the conversation. |
+| `model_unavailable` | The model or its connection was removed, the provider no longer serves the model, or it gave no answer on any try. |
+| `model_failed` | Any other failure of the provider's, an answer no turn could be made of, or a turn that timed out twice. |
+| **What the run depends on** | |
+| `installation_reconnect_required` | An installation's credential stopped working mid-run. |
+| `channel_session_removed` | A channel run used its session's memory when the session went with its agent's channel. |
+| `run_unavailable` | Nothing could take the run forward any more. |
+
+New codes can be added; treat one you don't know as you treat `model_failed`. Whatever the code, the run's `usage` says what it had taken when it failed.
+
 ## Limits
 
 A run starts with [its agent's limits](/concepts/agents/#limits) on turns and tokens, and the deployment's defaults for the counts the agent leaves unset. Its `limits` show what it started with, and stay as they are whatever the agent's become. A run that reaches one fails with `too_many_turns` or `token_limit`; its `usage` says what it had taken by then.

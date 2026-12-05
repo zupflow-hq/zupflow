@@ -178,6 +178,20 @@ function ConnectionPage() {
         </div>
       ) : null}
 
+      {c?.status === "out_of_credits" ? (
+        <div
+          role="alert"
+          className="mb-6 flex items-start gap-3 rounded-xl border border-destructive/30 bg-danger-soft/50 p-4 text-sm"
+        >
+          <AlertTriangleIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
+          <p className="flex-1">
+            The {MODEL_PROVIDERS[c.kind].name} account behind this key is out of credits. Runs on its models fail until
+            credits are added with {MODEL_PROVIDERS[c.kind].name}; the first run it answers sets the connection active
+            again.
+          </p>
+        </div>
+      ) : null}
+
       <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_18rem]">
         <section className="min-w-0">
           <SectionHeader title="Models" />
@@ -227,7 +241,7 @@ function ConnectionPage() {
           <AddModelsDialog
             org={org}
             connection={c}
-            open={Boolean(add) && c.status === "active"}
+            open={Boolean(add) && c.status !== "invalid_key"}
             onOpenChange={setAdding}
           />
           <RenameDialog
@@ -329,7 +343,7 @@ function ConnectionModels({
               Search what {MODEL_PROVIDERS[connection.kind].name} lists for this key and add the ones agents may use.
             </EmptyDescription>
           </EmptyHeader>
-          {admin && connection.status === "active" ? (
+          {admin && connection.status !== "invalid_key" ? (
             <EmptyContent>
               <Button onClick={onAdd}>
                 <PlusIcon />

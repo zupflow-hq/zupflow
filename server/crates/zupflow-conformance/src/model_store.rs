@@ -63,6 +63,7 @@ pub struct Stores<'a> {
 
 pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     connects_and_replaces_keys(&stores, &prepare).await;
+    keeps_what_the_provider_says_of_an_account(&stores, &prepare).await;
     adds_lists_and_renames_models(&stores, &prepare).await;
     keeps_defaults_and_agents_to_their_environment(&stores, &prepare).await;
     keeps_what_is_in_use(&stores, &prepare).await;
@@ -457,6 +458,112 @@ async fn connects_and_replaces_keys(stores: &Stores<'_>, prepare: &Prepare) {
             (AuditAction::ModelConnectionCreated, Some(Environment::Sandbox)),
         ],
         "one event per change, none for a refused one"
+    );
+}
+
+/// What a provider says of the account behind a connection's key (out of
+/// credits, then answering again) is kept beside the key's own state, for
+/// that connection alone, and is nobody's change.
+async fn keeps_what_the_provider_says_of_an_account(stores: &Stores<'_>, prepare: &Prepare) {
+    let t = tenant(prepare).await;
+    let org = t.organization_id;
+    let models = stores.models;
+    let connection = connect(stores, &t, Environment::Sandbox, ProviderKind::OpenRouter, "Router", 1).await;
+    let neighbour = connect(stores, &t, Environment::Sandbox, ProviderKind::OpenAi, "Neighbour", 2).await;
+    // What the provider says of the account behind the key is kept beside
+    // the key's own state: out of credits, until it answers again. For the
+    // connection named, in its own organization and environment, at the
+    // key's current version only; and it's nobody's change, so nothing else
+    // of the connection moves.
+    let status_of = |connection_id| async move {
+        models
+            .find_connection(org, None, connection_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let said = Timestamp::now();
+    for (organization, environment, version) in [
+        (org, Environment::Sandbox, 7),
+        (org, Environment::Production, 1),
+        (OrganizationId::generate(), Environment::Sandbox, 1),
+    ] {
+        models
+            .record_account_state(organization, environment, connection.id, version, true, said)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(connection.id).await,
+            ConnectionStatus::Active,
+            "another key version, environment or organization says nothing of this connection"
+        );
+    }
+    models
+        .record_account_state(org, Environment::Sandbox, connection.id, 1, true, said)
+        .await
+        .unwrap();
+    let empty = models.find_connection(org, None, connection.id).await.unwrap().unwrap();
+    assert_eq!(empty.status, ConnectionStatus::OutOfCredits);
+    assert_eq!(
+        (empty.updated_at, empty.key_version, &empty.api_key, empty.model_count),
+        (
+            connection.updated_at,
+            connection.key_version,
+            &connection.api_key,
+            connection.model_count
+        ),
+        "nothing a person set changed"
+    );
+    // Said again, it stays; answering under a replaced version changes nothing.
+    for (version, out_of_credits) in [(1, true), (7, false)] {
+        models
+            .record_account_state(org, Environment::Sandbox, connection.id, version, out_of_credits, said)
+            .await
+            .unwrap();
+        assert_eq!(status_of(connection.id).await, ConnectionStatus::OutOfCredits);
+    }
+    // The first answer makes it active again.
+    models
+        .record_account_state(org, Environment::Sandbox, connection.id, 1, false, said)
+        .await
+        .unwrap();
+    assert_eq!(status_of(connection.id).await, ConnectionStatus::Active);
+    // A refused key is the stronger word: the connection reads `invalid_key`
+    // whatever the account's state, and a new key clears both.
+    models
+        .record_account_state(org, Environment::Sandbox, connection.id, 1, true, said)
+        .await
+        .unwrap();
+    models
+        .mark_key_refused(org, Environment::Sandbox, connection.id, 1)
+        .await
+        .unwrap();
+    assert_eq!(status_of(connection.id).await, ConnectionStatus::InvalidKey);
+    let replaced = models
+        .replace_key(
+            org,
+            Environment::Sandbox,
+            connection.id,
+            admin(&t),
+            &KeyReplacement {
+                expected_version: 1,
+                key: key(11, "K3pa"),
+            },
+            Timestamp::now(),
+            &connection_entry(AuditAction::ModelConnectionKeyReplaced),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (replaced.key_version, replaced.status),
+        (2, ConnectionStatus::Active),
+        "a new key starts clean"
+    );
+    assert_eq!(
+        status_of(neighbour.id).await,
+        ConnectionStatus::Active,
+        "another connection never changed"
     );
 }
 

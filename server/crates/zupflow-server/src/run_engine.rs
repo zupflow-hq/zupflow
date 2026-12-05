@@ -79,7 +79,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zupflow_core::environment::Environment;
 use zupflow_core::ids::{
-    AgentId, InstallationId, MemoryTypeId, ModelId, OrganizationId, RunId, ToolCallId, WorkspaceId,
+    AgentId, InstallationId, MemoryTypeId, ModelConnectionId, ModelId, OrganizationId, RunId, ToolCallId, WorkspaceId,
 };
 use zupflow_core::installations::{Installation, InstallationStatus, InstalledApp};
 use zupflow_core::jobs::{Job, JobId, LeaseToken, Retry};
@@ -91,9 +91,10 @@ use zupflow_core::runs::digest::{Sha256Digest, call_digest};
 use zupflow_core::runs::history::recall_room;
 use zupflow_core::runs::names::{Candidate, Offer, OfferedTool, ToolHost, build_offer};
 use zupflow_core::runs::reducer::{
-    Facts, Gone, Idle, InstallationCheck, Io, LateAnswer, Limits, MODEL_FAILED, MODEL_KEY_INVALID, MODEL_UNAVAILABLE,
-    ModelAnswer, ModelRequest, ModelResult, Plan, SendCheck, SendRequest, SendResult, Unanswered, UnansweredWhy,
-    advance, calls_to_decide, fail_abandoned, frozen_offer, may_park_on, refuse_waiting,
+    Facts, Gone, Idle, InstallationCheck, Io, LateAnswer, Limits, MODEL_FAILED, MODEL_KEY_INVALID,
+    MODEL_OUT_OF_CREDITS, MODEL_REFUSED, MODEL_UNAVAILABLE, ModelAnswer, ModelRequest, ModelResult, Plan, SendCheck,
+    SendRequest, SendResult, Unanswered, UnansweredWhy, advance, calls_to_decide, fail_abandoned, frozen_offer,
+    may_park_on, refuse_waiting,
 };
 use zupflow_core::runs::state::{
     CallDecision, CallRecord, CallVerdict, ClaimantId, FrozenMemory, InvocationId, RequestId, SessionRecall, Snapshot,
@@ -933,6 +934,10 @@ impl<P: ToolPort> Driver<'_, P> {
                     tracing::error!(event = "runs.model_answer_invalid", provider = self.state.provider.name(), run_id = %self.run_id, why);
                 }
                 self.answered_by(model_id).await;
+                // An account that answers has something to spend again.
+                if reach.out_of_credits {
+                    self.account_state(connection_id, key_version, false).await;
+                }
                 (ModelResult::Answered(completion), "answered")
             }
             Err(ProviderError::Unavailable) => (unanswered(UnansweredWhy::NoAnswer, None), "unavailable"),
@@ -968,7 +973,7 @@ impl<P: ToolPort> Driver<'_, P> {
             }
             // The key is fine: this request wasn't. Nothing is marked.
             Err(ProviderError::Forbidden) => failed(
-                MODEL_FAILED,
+                MODEL_REFUSED,
                 format!(
                     "{} refused this request with {}'s key: the model may not be available in its region or to \
                      its account, or the provider flagged the conversation. Check the account with {}, or choose \
@@ -979,17 +984,22 @@ impl<P: ToolPort> Driver<'_, P> {
                 ),
                 "forbidden",
             ),
-            Err(ProviderError::OutOfCredits) => failed(
-                MODEL_FAILED,
-                format!(
-                    "The {} account behind {}'s key is out of credits. Add credits with {}, then start the run \
+            // The key is fine, and the account behind it is empty: the
+            // connection says so until the provider answers again.
+            Err(ProviderError::OutOfCredits) => {
+                self.account_state(connection_id, key_version, true).await;
+                failed(
+                    MODEL_OUT_OF_CREDITS,
+                    format!(
+                        "The {} account behind {}'s key is out of credits. Add credits with {}, then start the run \
                      again.",
-                    reach.kind.name(),
-                    reach.label,
-                    reach.kind.name()
-                ),
-                "out_of_credits",
-            ),
+                        reach.kind.name(),
+                        reach.label,
+                        reach.kind.name()
+                    ),
+                    "out_of_credits",
+                )
+            }
             Err(ProviderError::UnknownModel) => {
                 if let Err(error) = model_store
                     .record_model_status(
@@ -1024,6 +1034,27 @@ impl<P: ToolPort> Driver<'_, P> {
                     "failed",
                 )
             }
+        }
+    }
+
+    /// Records what the provider said of the account behind the run's
+    /// connection: out of credits, or answering again. Best effort: the
+    /// run's own failure says it either way.
+    async fn account_state(&self, connection_id: ModelConnectionId, key_version: u32, out_of_credits: bool) {
+        if let Err(error) = self
+            .state
+            .model_store
+            .record_account_state(
+                self.organization_id,
+                self.environment,
+                connection_id,
+                key_version,
+                out_of_credits,
+                self.state.clock.now(),
+            )
+            .await
+        {
+            tracing::warn!(event = "runs.account_state_failed", organization_id = %self.organization_id, %connection_id, %error);
         }
     }
 

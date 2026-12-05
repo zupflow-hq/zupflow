@@ -4530,7 +4530,8 @@
             "type": "string",
             "enum": [
               "active",
-              "invalid_key"
+              "invalid_key",
+              "out_of_credits"
             ]
           },
           "model_count": {
@@ -5329,6 +5330,22 @@
         "required": [
           "code",
           "message"
+        ]
+      },
+      "RunErrorCode": {
+        "type": "string",
+        "enum": [
+          "too_many_turns",
+          "token_limit",
+          "empty_output",
+          "model_out_of_credits",
+          "model_key_invalid",
+          "model_refused",
+          "model_unavailable",
+          "model_failed",
+          "installation_reconnect_required",
+          "channel_session_removed",
+          "run_unavailable"
         ]
       },
       "RunEvent": {

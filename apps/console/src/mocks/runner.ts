@@ -11,7 +11,14 @@
  * refused with the backend's fixed messages; a type that asks for approval
  * pauses the run. The mock sends no prompt, so it has no recall to show.
  */
-import type { ApiKeyId, RunError, RunEvent, RunEventType, ToolCallId } from "@zupflow/sdk";
+import {
+  type ApiKeyId,
+  MODEL_PROVIDERS,
+  type RunError,
+  type RunEvent,
+  type RunEventType,
+  type ToolCallId,
+} from "@zupflow/sdk";
 import { sampleToolCall } from "./catalog";
 import { newId } from "./ids";
 import { limitReached } from "./limits";
@@ -311,6 +318,14 @@ function modelRefusal(db: Db, run: RunRow): RunError | null {
     return {
       code: "model_key_invalid",
       message: `The model provider refused ${route.connection.label}'s key. Replace it under Model providers.`,
+    };
+  }
+  // The key is fine; the account behind it is empty, and stays so in the mock until the key is replaced.
+  if (route.connection.status === "out_of_credits") {
+    const provider = MODEL_PROVIDERS[route.connection.kind].name;
+    return {
+      code: "model_out_of_credits",
+      message: `The ${provider} account behind ${route.connection.label}'s key is out of credits. Add credits with ${provider}, then start the run again.`,
     };
   }
   return null;

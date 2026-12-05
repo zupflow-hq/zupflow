@@ -46,7 +46,13 @@ pub const DEFAULT_PAGE: u32 = 25;
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionStatus {
     Active,
+    /// The provider refused the key: nothing is asked of it until the key
+    /// is replaced.
     InvalidKey,
+    /// The provider answered that the account behind the key has nothing
+    /// left to spend. The key is fine and runs are still tried: the first
+    /// answer makes the connection active again.
+    OutOfCredits,
 }
 
 impl ConnectionStatus {
@@ -54,6 +60,7 @@ impl ConnectionStatus {
         match self {
             Self::Active => "active",
             Self::InvalidKey => "invalid_key",
+            Self::OutOfCredits => "out_of_credits",
         }
     }
 
@@ -61,6 +68,7 @@ impl ConnectionStatus {
         match value {
             "active" => Some(Self::Active),
             "invalid_key" => Some(Self::InvalidKey),
+            "out_of_credits" => Some(Self::OutOfCredits),
             _ => None,
         }
     }
@@ -376,6 +384,22 @@ pub trait ModelStore: Send + Sync {
         environment: Environment,
         connection_id: ModelConnectionId,
         key_version: u32,
+    ) -> Result<(), ModelStoreError>;
+
+    /// Records what the provider said of the account behind the key at
+    /// `key_version`: out of credits (the connection reads `out_of_credits`
+    /// unless its key is refused), or answering again (it reads as it did
+    /// before). Nothing changes once the key was replaced, which clears it
+    /// too. Writes only when it changes something. What Zupflow observed,
+    /// not a person's change: no audit.
+    async fn record_account_state(
+        &self,
+        organization_id: OrganizationId,
+        environment: Environment,
+        connection_id: ModelConnectionId,
+        key_version: u32,
+        out_of_credits: bool,
+        now: Timestamp,
     ) -> Result<(), ModelStoreError>;
 
     /// Records whether the provider serves the model now: `Unavailable`
