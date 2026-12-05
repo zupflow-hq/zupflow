@@ -1105,9 +1105,11 @@ function receiveCustomMessage(
     d.channel_conversations.push(conversation);
   }
   const live = conversation;
-  if (d.channel_messages.some((m) => mine(m) && m.conversation_id === live.id && m.external_id === event.message.id)) {
-    return { recorded: false, duplicate: true };
-  }
+  // Kept once: the same message again answers the ID it was first given.
+  const kept = d.channel_messages.find(
+    (m) => mine(m) && m.conversation_id === live.id && m.external_id === event.message.id,
+  );
+  if (kept) return { recorded: false, duplicate: true, message_id: kept.id };
   // The agent's own post, echoed back: recorded as the connection's own.
   const own = event.sender.id === connection.identity_external_id;
   let author: ChannelPersonRow | undefined;
@@ -1166,7 +1168,7 @@ function receiveCustomMessage(
     },
     at,
   );
-  return { recorded: true, duplicate: false };
+  return { recorded: true, duplicate: false, message_id: message.id };
 }
 
 /** An edit or deletion of a message the connection kept; one it never kept changes nothing. */
@@ -1183,14 +1185,15 @@ function changeCustomMessage(
         (m) => mine(m) && m.conversation_id === conversation.id && m.external_id === event.message.id,
       )
     : undefined;
-  if (!message) return { recorded: false, duplicate: false };
+  if (!message) return { recorded: false, duplicate: false, message_id: null };
   if (event.type === "message.edited") {
     // What it first said is never rewritten: the mock keeps only when it changed.
     message.edited_at = event.message.edited_at ? new Date(event.message.edited_at).toISOString() : at;
   } else {
     message.deleted_at = event.message.deleted_at ? new Date(event.message.deleted_at).toISOString() : at;
   }
-  return { recorded: true, duplicate: false };
+  // An edit or a deletion starts no run: it names no message to find one by.
+  return { recorded: true, duplicate: false, message_id: null };
 }
 
 const callback = z.object({

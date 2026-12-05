@@ -1578,11 +1578,22 @@
           },
           "duplicate": {
             "type": "boolean"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChannelMessageId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "recorded",
-          "duplicate"
+          "duplicate",
+          "message_id"
         ]
       },
       "ChannelConnectionId": {
@@ -5210,6 +5221,29 @@
               "string",
               "null"
             ]
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "message_id": {
+                  "$ref": "#/components/schemas/ChannelMessageId"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": [
+                    "started",
+                    "steered",
+                    "collected"
+                  ]
+                }
+              },
+              "required": [
+                "message_id",
+                "outcome"
+              ]
+            }
           }
         },
         "required": [
@@ -5218,7 +5252,8 @@
           "thread_key",
           "origin_message_id",
           "reason",
-          "silent_reason"
+          "silent_reason",
+          "messages"
         ]
       },
       "RunCompletedWebhookEvent": {
@@ -13386,6 +13421,15 @@
                 "failed",
                 "cancelled"
               ]
+            }
+          },
+          {
+            "name": "channel_message_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "description": "Only the run that took this channel message in (`channel.messages`): none until one does, and at most one for each agent that heard it. A malformed or unknown ID matches nothing.",
+              "$ref": "#/components/schemas/ChannelMessageId"
             }
           },
           {

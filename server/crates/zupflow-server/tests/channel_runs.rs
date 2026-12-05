@@ -197,6 +197,61 @@ async fn follows_up_only_for_the_agent_last_addressed_in_the_thread() {
     assert_eq!(world.runs(&main).await.len(), 2);
 }
 
+/// The run names every message it took in, oldest first, with how, exactly
+/// as its timeline received them; and each of those messages finds the run,
+/// and no other, in its workspace.
+async fn found_by_its_messages(world: &World, installed: &Installed, run: &Value) -> Vec<(String, String)> {
+    let events = world.setup.events(World::run_id(run)).await;
+    let received: Vec<(String, String)> = events
+        .iter()
+        .filter(|event| event["type"] == "channel_messages.received")
+        .flat_map(|event| {
+            let outcome = event["data"]["outcome"].as_str().unwrap().to_owned();
+            event["data"]["message_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |id| (id.as_str().unwrap().to_owned(), outcome.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let named: Vec<(String, String)> = run["channel"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            (
+                message["message_id"].as_str().unwrap().to_owned(),
+                message["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(named, received, "the run names what its timeline took in");
+    for (message_id, _) in &named {
+        let (status, body) = world
+            .setup
+            .kit
+            .send(
+                call(
+                    &installed.user,
+                    Method::GET,
+                    format!("/v1/workspaces/{}/runs?channel_message_id={message_id}", installed.ws),
+                )
+                .naming(&installed.org),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let found: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|found| found["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, [run["id"].as_str().unwrap()], "{message_id} finds its run alone");
+    }
+    named
+}
+
 #[tokio::test]
 async fn steers_a_message_into_a_run_paused_for_approval_at_its_next_turn() {
     let world = main_world().await;
@@ -228,6 +283,13 @@ async fn steers_a_message_into_a_run_paused_for_approval_at_its_next_turn() {
         world.taken_in(run).await,
         [("started".to_owned(), 1), ("steered".to_owned(), 1)]
     );
+    // The run names both, and either finds it.
+    let outcomes: Vec<String> = found_by_its_messages(&world, main, &runs[0])
+        .await
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect();
+    assert_eq!(outcomes, ["started", "steered"]);
 }
 
 #[tokio::test]
@@ -258,6 +320,17 @@ async fn collects_what_arrives_mid_run_into_one_run_after_it() {
         world.taken_in(World::run_id(collected)).await,
         [("collected".to_owned(), 2)]
     );
+    // Each run names its own messages, and a message finds the run that
+    // took it in, never the one it waited for.
+    let first_took = found_by_its_messages(&world, main, &runs[0]).await;
+    let then_took = found_by_its_messages(&world, main, collected).await;
+    assert_eq!(
+        (first_took.len(), then_took.len()),
+        (1, 2),
+        "{first_took:?} {then_took:?}"
+    );
+    assert_eq!(first_took[0].1, "started");
+    assert!(then_took.iter().all(|(_, outcome)| outcome == "collected"));
 }
 
 #[tokio::test]

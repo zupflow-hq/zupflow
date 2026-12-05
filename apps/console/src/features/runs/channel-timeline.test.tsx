@@ -77,6 +77,7 @@ const run: Run = {
     origin_message_id: origin.id,
     reason: "mentioned",
     silent_reason: null,
+    messages: [{ message_id: origin.id, outcome: "started" }],
   },
   memory: "agent",
   status: "completed",

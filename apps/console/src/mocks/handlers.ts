@@ -2566,6 +2566,8 @@ export function createHandlers(apiBase: string) {
         const url = new URL(request.url);
         const agentId = url.searchParams.get("agent_id");
         const status = url.searchParams.get("status");
+        // The run that took a channel message in: none until one does.
+        const messageId = url.searchParams.get("channel_message_id");
         if (status && !(RUN_STATUSES as readonly string[]).includes(status)) {
           throw new ApiFailure(400, "validation_failed", "Unknown status.", { status: "Unknown status." });
         }
@@ -2575,7 +2577,8 @@ export function createHandlers(apiBase: string) {
             (r) =>
               inWorkspace(r, access.workspace) &&
               (!agentId || r.agent_id === agentId) &&
-              (!status || r.status === status),
+              (!status || r.status === status) &&
+              (!messageId || (r.channel?.messages.some((m) => m.message_id === messageId) ?? false)),
           )
           .sort((a, b) => b.created_at.localeCompare(a.created_at));
         const { page, meta } = paginate(rows, url.searchParams.get("cursor"), limit);

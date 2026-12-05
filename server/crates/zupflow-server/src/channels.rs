@@ -2012,6 +2012,10 @@ fn custom_event(
 struct EventResult {
     recorded: bool,
     duplicate: bool,
+    /// The message a `message.created` names, the same however often it's
+    /// sent: what a run that takes it in is found by. `null` for an edit or
+    /// a deletion.
+    message_id: Option<zupflow_core::ids::ChannelMessageId>,
 }
 
 async fn receive_connection_event(
@@ -2073,21 +2077,34 @@ async fn receive_connection_event(
         .await
         .map_err(channel_failure)?;
     use zupflow_core::channels::store::DeliveryOutcome;
-    let (recorded, duplicate) = match outcome {
+    let (recorded, duplicate, message_id) = match outcome {
         DeliveryOutcome::Message {
             message_id, new: true, ..
         } => {
             tracing::info!(event = "channels.message_received", %organization_id, %workspace_id, connection_id = %connection.id, %message_id);
-            (true, false)
+            (true, false, Some(message_id))
         }
-        DeliveryOutcome::Message { new: false, .. } | DeliveryOutcome::Duplicate => (false, true),
+        // Kept once: the same message again answers the ID it was given.
+        DeliveryOutcome::Message {
+            message_id, new: false, ..
+        } => (false, true, Some(message_id)),
+        DeliveryOutcome::Duplicate => (false, true, None),
         DeliveryOutcome::Changed { message_id, .. } => {
             tracing::info!(event = "channels.message_changed", %organization_id, %workspace_id, connection_id = %connection.id, %message_id);
-            (true, false)
+            (true, false, None)
         }
-        DeliveryOutcome::Ignored | DeliveryOutcome::Uninstalled | DeliveryOutcome::Joined { .. } => (false, false),
+        DeliveryOutcome::Ignored | DeliveryOutcome::Uninstalled | DeliveryOutcome::Joined { .. } => {
+            (false, false, None)
+        }
     };
-    Ok(envelope(StatusCode::ACCEPTED, EventResult { recorded, duplicate }))
+    Ok(envelope(
+        StatusCode::ACCEPTED,
+        EventResult {
+            recorded,
+            duplicate,
+            message_id,
+        },
+    ))
 }
 
 async fn list_conversations(

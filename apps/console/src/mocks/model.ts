@@ -56,6 +56,7 @@ import type {
   NewToolLevel,
   OrganizationId,
   PutAgentChannelInput,
+  RunChannel,
   RunError,
   RunEvent,
   RunId,
@@ -464,6 +465,8 @@ export interface RunChannelRow {
   origin_message_id: ChannelMessageId | null;
   reason: ChannelWakeReason;
   silent_reason: string | null;
+  /** Every message the run took in, oldest first, with how. */
+  messages: RunChannel["messages"];
 }
 
 /** A run's model and its route, as resolved when the run was created. */

@@ -40,7 +40,9 @@ use uuid::Uuid;
 use zupflow_core::agents::{AgentError, AgentStatus};
 use zupflow_core::environment::Environment;
 use zupflow_core::error::ApiError;
-use zupflow_core::ids::{AgentId, OrganizationId, RunEventId, RunId, SessionId, ToolCallId, WorkspaceId};
+use zupflow_core::ids::{
+    AgentId, ChannelMessageId, OrganizationId, RunEventId, RunId, SessionId, ToolCallId, WorkspaceId,
+};
 use zupflow_core::organizations::MemberRole;
 use zupflow_core::runs::reducer::{self, Approval, ControlError, Limits};
 use zupflow_core::runs::state::{RequestId, Snapshot};
@@ -368,12 +370,24 @@ async fn list_runs(
             Err(_) => return Ok(empty_page()),
         },
     };
+    // So does a channel message ID that isn't one.
+    let channel_message_id = match query.get("channel_message_id").filter(|value| !value.is_empty()) {
+        None => None,
+        Some(value) => match ChannelMessageId::parse(value) {
+            Ok(message_id) => Some(message_id),
+            Err(_) => return Ok(empty_page()),
+        },
+    };
     let page = state
         .runs
         .list_runs(
             access.access.organization_id,
             access.workspace.id,
-            &RunFilter { agent_id, status },
+            &RunFilter {
+                agent_id,
+                status,
+                channel_message_id,
+            },
             cursor(&query),
             page_limit(&query),
         )

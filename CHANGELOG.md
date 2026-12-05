@@ -6,6 +6,7 @@
 - `run.failed` and `run.cancelled` events carry the run's `usage`, as `run.completed` does.
 - A `model.answered` timeline event for each answer, with what the provider counted for it and whether it became a turn.
 - `GET /v1/workspaces/{ws}/runs/{run}/attempts` (`runs.attempts` in the SDK) lists the requests a run sent its model, each with its own usage.
+- **A custom chat's message is traced to its run.** The answer to a `message.created` event carries `message_id`; a channel run lists the messages it took in, each `started`, `steered` or `collected` (`channel.messages`); and `GET /v1/workspaces/{ws}/runs?channel_message_id=` finds the run that took a message in.
 - **Run limits for each agent.** An agent's `limits` bound what each of its runs may take: `max_turns`, and tokens in three counts (`max_output_tokens`, `max_uncached_input_tokens`, `max_cache_read_input_tokens`). A run can be started tighter than its agent, never looser, and keeps the limits it started with; its `limits` show them. A run that reaches a token limit fails `token_limit`. `ZUPFLOW_MAX_TURNS` stays the default for agents that set no turn limit, and `ZUPFLOW_MAX_RUN_OUTPUT_TOKENS`, `ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS` and `ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS` set the token defaults.
 
 ## 0.1.0 (alpha) — 2026-10-24

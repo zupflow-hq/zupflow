@@ -166,11 +166,83 @@ async fn answers_every_dm_and_delivers_the_answer_signed() {
     let dm = json!({ "id": "dm-ana", "kind": "dm" });
     let (status, answer) = chat.tell(message("d-1", dm.clone(), "hello there", false)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-    assert_eq!(answer["data"], json!({ "recorded": true, "duplicate": false }));
+    assert_eq!(
+        (&answer["data"]["recorded"], &answer["data"]["duplicate"]),
+        (&json!(true), &json!(false))
+    );
+    // The answer names the message: what the run that takes it in is found by.
+    let heard = answer["data"]["message_id"]
+        .as_str()
+        .expect("the message's ID")
+        .to_owned();
+    assert!(heard.starts_with("chmsg_"), "{heard}");
+    let found = |message_id: String, ws: String| {
+        let setup = &chat.setup;
+        async move {
+            let (status, body) = setup
+                .kit
+                .send(
+                    call(
+                        "alice",
+                        Method::GET,
+                        format!("/v1/workspaces/{ws}/runs?channel_message_id={message_id}"),
+                    )
+                    .naming(&setup.org),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].as_array().unwrap().clone()
+        }
+    };
+    // Heard, and not yet taken in by any run.
+    assert!(found(heard.clone(), chat.setup.ws.clone()).await.is_empty());
+    // Told again, by the same event or another, it is the same message.
+    for again in [
+        message("d-1", dm.clone(), "hello there", false),
+        json!({
+            "type": "message.created",
+            "event_id": "ev-d-1-again",
+            "conversation": dm.clone(),
+            "message": { "id": "d-1", "text": "hello there", "sent_at": "2026-10-20T10:00:00Z" },
+            "sender": { "id": "u-ana", "name": "Ana Souza", "handle": "ana" },
+            "mentions_agent": false,
+        }),
+    ] {
+        let (status, answer) = chat.tell(again).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(
+            answer["data"],
+            json!({ "recorded": false, "duplicate": true, "message_id": heard })
+        );
+    }
     chat.work().await;
     let runs = chat.runs().await;
     assert_eq!(runs.len(), 1, "{runs:?}");
     let run = &runs[0];
+    // The run names the message as the one that started it, and the message finds the run.
+    assert_eq!(
+        run["channel"]["messages"],
+        json!([{ "message_id": heard, "outcome": "started" }])
+    );
+    assert_eq!(run["channel"]["origin_message_id"], heard.as_str());
+    let taken = found(heard.clone(), chat.setup.ws.clone()).await;
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0]["id"], run["id"]);
+    // From another workspace of the organization, the message finds nothing;
+    // nor does an ID that isn't a message's.
+    let elsewhere = id(&chat
+        .setup
+        .server
+        .workspace("alice", &chat.setup.org, "elsewhere", "sandbox")
+        .await)
+    .to_owned();
+    assert!(found(heard.clone(), elsewhere).await.is_empty());
+    assert!(
+        found("not-a-message".to_owned(), chat.setup.ws.clone())
+            .await
+            .is_empty()
+    );
+    assert!(found(id(run).to_owned(), chat.setup.ws.clone()).await.is_empty());
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(run["trigger"], "channel");
     assert_eq!(run["channel"]["reason"], "direct_message");
@@ -336,12 +408,16 @@ async fn hears_each_message_once_and_only_from_the_backends_key() {
     let chat = chat().await;
     let dm = json!({ "id": "dm-ana", "kind": "dm" });
     let event = message("d-1", dm, "hello there", false);
-    assert_eq!(chat.tell(event.clone()).await.1["data"]["duplicate"], false);
+    let first = chat.tell(event.clone()).await.1;
+    assert_eq!(first["data"]["duplicate"], false);
     let mut again = event.clone();
     again["event_id"] = json!("ev-retried");
     let (status, answer) = chat.tell(again).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(answer["data"], json!({ "recorded": false, "duplicate": true }));
+    assert_eq!(
+        answer["data"],
+        json!({ "recorded": false, "duplicate": true, "message_id": first["data"]["message_id"] })
+    );
     chat.work().await;
     assert_eq!(chat.runs().await.len(), 1, "answered once");
 

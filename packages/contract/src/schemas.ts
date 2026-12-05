@@ -1842,10 +1842,21 @@ export const ChannelConnectionEvent = named(
 );
 export type ChannelConnectionEvent = z.infer<typeof ChannelConnectionEvent>;
 
-/** `recorded`: the event changed what Zupflow keeps; `duplicate`: it was recorded before. */
+/**
+ * `recorded`: the event changed what Zupflow keeps; `duplicate`: it was
+ * recorded before. `message_id` is Zupflow's ID for the message a
+ * `message.created` names, the same however often the event is sent, and
+ * `null` for an edit or a deletion. Keep it to find the run that takes the
+ * message in: `GET /v1/workspaces/{ws}/runs?channel_message_id=`, and each
+ * run's `channel.messages`.
+ */
 export const ChannelConnectionEventResult = named(
   "ChannelConnectionEventResult",
-  z.object({ recorded: z.boolean(), duplicate: z.boolean() }),
+  z.object({
+    recorded: z.boolean(),
+    duplicate: z.boolean(),
+    message_id: idSchema("channel_message").nullable(),
+  }),
 );
 export type ChannelConnectionEventResult = z.infer<typeof ChannelConnectionEventResult>;
 
@@ -2351,6 +2362,10 @@ export type RunError = z.infer<typeof RunError>;
 export const ChannelWakeReason = z.enum(["direct_message", "mentioned", "thread_follow_up"]);
 export type ChannelWakeReason = z.infer<typeof ChannelWakeReason>;
 
+/** What became of channel messages a run took in: they started it, joined it mid-run, or were collected after it. */
+export const ChannelMessagesOutcome = z.enum(["started", "steered", "collected"]);
+export type ChannelMessagesOutcome = z.infer<typeof ChannelMessagesOutcome>;
+
 /** Where a channel run came from. */
 export const RunChannel = named(
   "RunChannel",
@@ -2363,6 +2378,15 @@ export const RunChannel = named(
     reason: ChannelWakeReason,
     /** The reason the agent gave `stay_silent`; null when it answered. */
     silent_reason: z.string().nullable(),
+    /**
+     * Every message the run took in, oldest first, with how: `started` (it
+     * woke the agent and began the run), `steered` (it arrived while the
+     * run worked, and joined it before its next turn) or `collected` (it
+     * arrived while the session's run before worked, waited for it, and
+     * began this one). A message one run takes in is taken in by no other.
+     * One that retention removed is no longer listed.
+     */
+    messages: z.array(z.object({ message_id: idSchema("channel_message"), outcome: ChannelMessagesOutcome })),
   }),
 );
 export type RunChannel = z.infer<typeof RunChannel>;
@@ -2426,6 +2450,11 @@ export type CreateRunInput = z.infer<typeof CreateRunInput>;
 export const RunListQuery = z.object({
   agent_id: idSchema("agent").optional().describe("Only this agent's runs. A malformed or unknown ID matches nothing."),
   status: RunStatus.optional(),
+  channel_message_id: idSchema("channel_message")
+    .optional()
+    .describe(
+      "Only the run that took this channel message in (`channel.messages`): none until one does, and at most one for each agent that heard it. A malformed or unknown ID matches nothing.",
+    ),
   cursor: z.string().optional(),
   limit: z
     .number()
@@ -2486,10 +2515,6 @@ export const ToolCallRef = z.union([InstallationToolCallRef, ChannelToolCallRef,
 export type ToolCallRef = z.infer<typeof ToolCallRef>;
 const toolCall = <S extends z.ZodRawShape>(shape: S) =>
   z.union([InstallationToolCallRef.extend(shape), ChannelToolCallRef.extend(shape), MemoryToolCallRef.extend(shape)]);
-
-/** What became of channel messages a run took in: they started it, joined it mid-run, or were collected after it. */
-export const ChannelMessagesOutcome = z.enum(["started", "steered", "collected"]);
-export type ChannelMessagesOutcome = z.infer<typeof ChannelMessagesOutcome>;
 
 export const ApprovalDecision = z.enum(["approved", "denied"]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecision>;

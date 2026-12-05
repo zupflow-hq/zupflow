@@ -353,6 +353,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
       origin_message_id: origin.id,
       reason,
       silent_reason: silent,
+      messages: [{ message_id: origin.id, outcome: "started" }],
     },
     memory: "agent",
     status: "completed",
@@ -511,6 +512,8 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     { agoMs: 3 * HOUR - 50_000, type: "message.assistant", data: { text: m.boardAnswer.text } },
     { agoMs: 3 * HOUR - 52_000, type: "run.completed", data: { usage: direct.usage } },
   ]);
+  // The second message joined the run while it worked.
+  direct.channel?.messages.push({ message_id: m.narrow.id, outcome: "steered" });
   m.boardAnswer.run_id = direct.id;
 
   return [mention, followUp, direct];

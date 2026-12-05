@@ -60,7 +60,7 @@ use zupflow_core::runs::transition::{
 use zupflow_core::runs::{
     AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, Failure, LimitField,
     MemoryMode, OrganizationRun, OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter,
-    RunLimits, RunStatus, RunTrigger, RunUsage, TakenIn, UsageDay,
+    RunLimits, RunStatus, RunTrigger, RunUsage, TakenIn, TakenMessage, UsageDay,
 };
 use zupflow_core::scope::Scope;
 use zupflow_core::time::{Clock, SystemClock, Timestamp};
@@ -2481,7 +2481,12 @@ macro_rules! run_columns {
              r.channel_thread_key, r.channel_reason, r.silent_reason, r.max_turns, r.max_output_tokens, \
              r.max_uncached_input_tokens, r.max_cache_read_input_tokens, \
              (SELECT g.id FROM channel_messages g WHERE g.organization_id = r.organization_id \
-              AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id"
+              AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id, \
+             (SELECT json_group_array(json_array(lower(hex(taken.message_id)), taken.outcome)) FROM \
+              (SELECT d.message_id, d.outcome FROM channel_dispatches d \
+               WHERE d.organization_id = r.organization_id AND d.workspace_id = r.workspace_id \
+               AND d.run_id = r.id AND d.outcome IN ('started', 'steered', 'collected') \
+               ORDER BY d.created_at, d.id) taken) AS taken_messages"
         )
     };
 }
@@ -2497,6 +2502,26 @@ const FIND_RUN: &str = concat!(
      AND a.workspace_id = r.workspace_id AND a.id = r.agent_id \
      WHERE r.organization_id = ? AND r.workspace_id = ? AND r.id = ?"
 );
+
+/// The messages a channel run took in, oldest first, from its row's
+/// `taken_messages`: the run's own dispatches, read in the run's scope, as
+/// pairs of the message's ID and how it was taken in.
+fn taken_messages(row: &SqliteRow) -> Result<Vec<TakenMessage>, StoreError> {
+    let taken: Option<String> = row.try_get("taken_messages").map_err(unreadable)?;
+    let Some(taken) = taken else { return Ok(Vec::new()) };
+    let pairs: Vec<(String, String)> = serde_json::from_str(&taken).map_err(unreadable)?;
+    pairs
+        .into_iter()
+        .map(|(message, outcome)| {
+            Ok(TakenMessage {
+                message_id: ChannelMessageId::from_uuid(
+                    Uuid::try_parse(&message).map_err(|_| corrupt("a taken message's ID"))?,
+                ),
+                outcome: TakenIn::parse(&outcome).ok_or_else(|| corrupt("how a message was taken in"))?,
+            })
+        })
+        .collect()
+}
 
 /// Where a channel run came from; `None` for any other. Its origin message
 /// is named only while it's kept.
@@ -2519,6 +2544,7 @@ fn run_channel(row: &SqliteRow) -> Result<Option<RunChannel>, StoreError> {
         origin_message_id: origin.map(ChannelMessageId::from_uuid),
         reason: DispatchReason::parse(&reason).ok_or_else(|| corrupt("a channel run's reason"))?,
         silent_reason: row.try_get("silent_reason").map_err(unreadable)?,
+        messages: taken_messages(row)?,
     }))
 }
 
@@ -3060,6 +3086,18 @@ impl RunStore for SqliteRunStore {
             if let Some(status) = filter.status {
                 query.push(" AND r.status = ");
                 query.push_bind(status.as_str());
+            }
+            // The run that took the message in, matched in the run's own
+            // organization and workspace: another workspace's message, or
+            // one no run took in, finds nothing.
+            if let Some(message_id) = filter.channel_message_id {
+                query.push(
+                    " AND EXISTS (SELECT 1 FROM channel_dispatches d WHERE d.organization_id = r.organization_id \
+                     AND d.workspace_id = r.workspace_id AND d.run_id = r.id \
+                     AND d.outcome IN ('started', 'steered', 'collected') AND d.message_id = ",
+                );
+                query.push_bind(message_id.uuid());
+                query.push(")");
             }
         };
         let mut transaction = self.database.pool().begin().await.map_err(failed("list_runs"))?;

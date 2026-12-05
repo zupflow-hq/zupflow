@@ -675,6 +675,7 @@ pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     abandons_a_model_attempt_a_stopped_worker_left(&stores, a, agent_a).await;
     counts_an_answer_that_made_no_turn(&stores, a, b, agent_a, agent_b).await;
     keeps_the_limits_a_run_was_admitted_with(&stores, a, agent_a).await;
+    finds_no_run_by_a_message_none_took_in(&stores, a, agent_a).await;
     yields_without_using_an_attempt(&stores, a, agent_a).await;
     fails_a_run_whose_model_stays_silent(&stores, a, agent_a).await;
     waits_as_the_provider_says_and_stops_at_a_second_timeout(&stores, a, agent_a).await;
@@ -971,6 +972,7 @@ async fn lists_newest_first_in_scope(
             org,
             a.workspace,
             &RunFilter {
+                channel_message_id: None,
                 agent_id: Some(agent_sibling),
                 status: None,
             },
@@ -1001,6 +1003,7 @@ async fn lists_newest_first_in_scope(
             org,
             a.workspace,
             &RunFilter {
+                channel_message_id: None,
                 agent_id: Some(agent_a),
                 status: Some(RunStatus::Cancelled),
             },
@@ -4149,6 +4152,44 @@ async fn counts_an_answer_that_made_no_turn(
             (AttemptState::Unanswered, true, None, false),
             (AttemptState::Unanswered, false, None, false)
         ]
+    );
+    jobs_of(stores, RUN_JOB, None).await;
+    drain_announcements(stores).await;
+}
+
+/// A run is listed by a channel message only when it took that message in:
+/// a run no thread started names none, and a message no run took in, or an
+/// ID that is no message's, finds nothing.
+async fn finds_no_run_by_a_message_none_took_in(stores: &Stores<'_>, a: Tenant, agent_a: AgentId) {
+    use zupflow_core::ids::ChannelMessageId;
+
+    let org = a.organization_id;
+    let at = admitted(stores, org, a.workspace, agent_a, "No thread").await;
+    let run = stores.runs.find_run(at.org, at.ws, at.run).await.unwrap().unwrap();
+    assert_eq!(run.channel, None, "a run the API started came from no channel");
+    let by_message = RunFilter {
+        channel_message_id: Some(ChannelMessageId::generate()),
+        ..RunFilter::default()
+    };
+    let found = stores
+        .runs
+        .list_runs(org, a.workspace, &by_message, None, 100)
+        .await
+        .unwrap();
+    assert_eq!((found.items.len(), found.total, found.next_cursor), (0, 0, None));
+    // The filter narrows a list, never widens it: with the run's own agent too.
+    let narrowed = RunFilter {
+        agent_id: Some(agent_a),
+        ..by_message
+    };
+    assert!(
+        stores
+            .runs
+            .list_runs(org, a.workspace, &narrowed, None, 100)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
     );
     jobs_of(stores, RUN_JOB, None).await;
     drain_announcements(stores).await;

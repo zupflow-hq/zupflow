@@ -165,6 +165,17 @@ pub struct RunChannel {
     pub reason: DispatchReason,
     /// The reason the agent gave for staying silent; `None` when it answered.
     pub silent_reason: Option<String>,
+    /// Every message the run took in, oldest first, with how. A message
+    /// retention removed is no longer among them.
+    pub messages: Vec<TakenMessage>,
+}
+
+/// A channel message a run took in, and how: the contract's entry of
+/// `RunChannel.messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TakenMessage {
+    pub message_id: ChannelMessageId,
+    pub outcome: TakenIn,
 }
 
 fn reason_str<S: serde::Serializer>(reason: &DispatchReason, serializer: S) -> Result<S::Ok, S::Error> {
@@ -181,6 +192,17 @@ pub enum TakenIn {
     Steered,
     /// They waited for the run before, and started this one after it.
     Collected,
+}
+
+impl TakenIn {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "started" => Some(Self::Started),
+            "steered" => Some(Self::Steered),
+            "collected" => Some(Self::Collected),
+            _ => None,
+        }
+    }
 }
 
 /// A channel run's admission: where it comes from in its session, and
@@ -663,6 +685,8 @@ pub struct CallOutcome {
 pub struct RunFilter {
     pub agent_id: Option<AgentId>,
     pub status: Option<RunStatus>,
+    /// Only runs that took this channel message in: none until one does.
+    pub channel_message_id: Option<ChannelMessageId>,
 }
 
 /// An organization's runs, filtered.

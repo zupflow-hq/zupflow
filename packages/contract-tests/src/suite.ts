@@ -22,6 +22,7 @@ import {
   type ChannelAppId,
   type ChannelAppManagerConnectResult,
   type ChannelConnectionEvent,
+  type ChannelMessageId,
   type CreateAgentInput,
   type CreateChannelConnectionInput,
   type CreateConnectSessionInput,
@@ -6503,14 +6504,20 @@ export function contractSuite(target: Target) {
         expect(await answer(owner.channelConnections.sendEvent(ws, connection.id, created("m-1")))).toBe(
           "403 api_key_required",
         );
-        expect(await key.channelConnections.sendEvent(ws, connection.id, created("m-1"))).toEqual({
-          recorded: true,
-          duplicate: false,
-        });
-        // The same message again, under another event ID, is the same message.
+        const heard = await key.channelConnections.sendEvent(ws, connection.id, created("m-1"));
+        expect(heard).toMatchObject({ recorded: true, duplicate: false });
+        // The answer names the message, by the ID a run that takes it in is found with.
+        const heardId = must(heard.message_id, "the message's ID");
+        // The same message again, under another event ID, is the same message, under the same ID.
         expect(
           await key.channelConnections.sendEvent(ws, connection.id, { ...created("m-1"), event_id: "ev-again" }),
-        ).toEqual({ recorded: false, duplicate: true });
+        ).toEqual({ recorded: false, duplicate: true, message_id: heardId });
+        // The very same event again, too.
+        expect(await key.channelConnections.sendEvent(ws, connection.id, created("m-1"))).toEqual({
+          recorded: false,
+          duplicate: true,
+          message_id: heardId,
+        });
         const conversation = must(
           (await owner.channelConnections.conversations(ws, connection.id)).items.find(
             (c) => c.external_id === "general",
@@ -6521,6 +6528,7 @@ export function contractSuite(target: Target) {
         const read = async () => (await owner.channelConnections.messages(ws, connection.id, conversation.id)).items;
         const [first] = await read();
         expect(first).toMatchObject({
+          id: heardId,
           direction: "inbound",
           external_id: "m-1",
           thread_key: "m-1",
@@ -6554,7 +6562,7 @@ export function contractSuite(target: Target) {
             conversation: { id: "general" },
             message: { id: "m-1", text: "message m-1, edited" },
           }),
-        ).toEqual({ recorded: true, duplicate: false });
+        ).toEqual({ recorded: true, duplicate: false, message_id: null });
         expect(
           must(
             (await read()).find((m) => m.external_id === "m-1"),
@@ -6581,7 +6589,46 @@ export function contractSuite(target: Target) {
             conversation: { id: "general" },
             message: { id: "m-unknown" },
           }),
-        ).toEqual({ recorded: false, duplicate: false });
+        ).toEqual({ recorded: false, duplicate: false, message_id: null });
+
+        // A run that takes a message in names it, and is found by it. Nobody was asked here (the message
+        // named no agent), so no run took it in; and an ID that names no message of the workspace finds none.
+        const taken = (await owner.runs.list(ws, { channel_message_id: heardId, limit: 100 })).items;
+        for (const run of taken) {
+          expect(run.channel?.messages.map((m) => m.message_id)).toContain(heardId);
+        }
+        for (const none of ["chmsg_0000000000000000000000", "not-an-id", fx.apps.taskboard]) {
+          expect(
+            (await owner.runs.list(ws, { channel_message_id: none as ChannelMessageId })).items,
+            String(none),
+          ).toEqual([]);
+        }
+        // Another workspace's run list never finds this workspace's message.
+        expect((await owner.runs.list(fx.workspaces.qaPlayground.id, { channel_message_id: heardId })).items).toEqual(
+          [],
+        );
+        // Every channel run the workspaces show names what it took in, oldest first, and is found by each.
+        for (const workspace of [ws, fx.workspaces.acme.id]) {
+          const channelRuns = (await owner.runs.list(workspace, { limit: 100 })).items.filter((run) => run.channel);
+          for (const run of channelRuns.slice(0, 5)) {
+            const messages = run.channel?.messages ?? [];
+            expect(messages[0]?.outcome === "started" || messages[0]?.outcome === "collected", run.id).toBe(
+              messages.length > 0,
+            );
+            if (run.channel?.origin_message_id) {
+              expect(messages.map((m) => m.message_id)).toContain(run.channel.origin_message_id);
+            }
+            for (const message of messages) {
+              const found = (await owner.runs.list(workspace, { channel_message_id: message.message_id })).items;
+              expect(
+                found.map((r) => r.id),
+                message.message_id,
+              ).toContain(run.id);
+              // An agent takes a message in once, whatever became of it.
+              expect(found.filter((r) => r.agent_id === run.agent_id)).toHaveLength(1);
+            }
+          }
+        }
 
         // A DM's top level is one thread: one session for the whole conversation.
         await key.channelConnections.sendEvent(
@@ -6723,13 +6770,16 @@ export function contractSuite(target: Target) {
             message: { id: "m-1", text: `chat ${i}`, sent_at: new Date().toISOString() },
             sender: { id: "u-ana", name: `Ana ${i}`, handle: `ana${i}` },
           });
+        const heard = new Set<string | null>();
         for (const [i, chat] of chats.entries()) {
           // Each chat's first sending of the same IDs is its own, never a duplicate of another's.
-          expect(await chat.key.channelConnections.sendEvent(chat.ws, chat.made.connection.id, said(i))).toEqual({
-            recorded: true,
-            duplicate: false,
-          });
+          const answer = await chat.key.channelConnections.sendEvent(chat.ws, chat.made.connection.id, said(i));
+          expect(answer).toMatchObject({ recorded: true, duplicate: false });
+          heard.add(answer.message_id);
         }
+        // And each is a message of its own, under its own ID.
+        expect(heard.has(null)).toBe(false);
+        expect(heard.size).toBe(chats.length);
         // An edit and a deletion in one chat change only its own message.
         await neighbour.key.channelConnections.sendEvent(here, neighbour.made.connection.id, {
           type: "message.edited",
