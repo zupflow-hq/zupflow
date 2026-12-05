@@ -222,6 +222,10 @@ pub struct PrepareModel {
     /// attempt: one new user turn, at the end of the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steer: Option<Steer>,
+    /// The run reached a limit and this is the request for its last answer:
+    /// the run keeps the turn as its wrap-up turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wrap_up: bool,
 }
 
 /// Waiting messages a channel run takes in at a turn boundary.

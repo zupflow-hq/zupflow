@@ -1487,6 +1487,7 @@ async fn refuses_a_stale_or_expired_owner(stores: &Stores<'_>, a: Tenant, agent_
         (
             owner(epoch, claimant, true),
             Operation::PrepareModel(PrepareModel {
+                wrap_up: false,
                 turn: 0,
                 attempt: 1,
                 abandons: None,
@@ -1601,6 +1602,7 @@ async fn refuses_steps_without_their_guards(stores: &Stores<'_>, a: Tenant, agen
     }
     let epoch = claim(stores, at, who).await;
     let prepare_op = Operation::PrepareModel(PrepareModel {
+        wrap_up: false,
         turn: 0,
         attempt: 1,
         abandons: None,
@@ -1633,6 +1635,7 @@ async fn refuses_steps_without_their_guards(stores: &Stores<'_>, a: Tenant, agen
         at,
         owner(epoch, who, true),
         Operation::PrepareModel(PrepareModel {
+            wrap_up: false,
             turn: 3,
             attempt: 1,
             abandons: None,
@@ -2217,6 +2220,7 @@ async fn keeps_a_runs_memory_with_its_attempts(stores: &Stores<'_>, a: Tenant, a
     let notes_type = customer_notes();
     let prepare_with = |memory: Option<FrozenMemory>, turn: u32, attempt: u32, abandons: Option<u32>| {
         Operation::PrepareModel(PrepareModel {
+            wrap_up: false,
             turn,
             attempt,
             abandons,
@@ -4200,7 +4204,7 @@ async fn finds_no_run_by_a_message_none_took_in(stores: &Stores<'_>, a: Tenant, 
 /// none carries none, and one out of range is refused.
 async fn keeps_the_limits_a_run_was_admitted_with(stores: &Stores<'_>, a: Tenant, agent_a: AgentId) {
     use zupflow_core::runs::reducer::{TOKEN_LIMIT, TOO_MANY_TURNS};
-    use zupflow_core::runs::{LimitField, RunLimits};
+    use zupflow_core::runs::{EndedBy, LimitField, OnLimit, RunLimits};
 
     let org = a.organization_id;
     let plain = admitted(stores, org, a.workspace, agent_a, "No limits").await;
@@ -4237,6 +4241,7 @@ async fn keeps_the_limits_a_run_was_admitted_with(stores: &Stores<'_>, a: Tenant
     };
     // One answer's worth of output: the suite's model writes 3 tokens.
     let limits = RunLimits {
+        on_limit: None,
         max_turns: Some(5),
         max_output_tokens: Some(3),
         max_uncached_input_tokens: None,
@@ -4289,6 +4294,80 @@ async fn keeps_the_limits_a_run_was_admitted_with(stores: &Stores<'_>, a: Tenant
     answer(stores, at, who, epoch, calls(&[("a", "missing_tool")]), |_| allow()).await;
     let (_, failed) = step(stores, at, &facts(stores, who, Some(epoch))).await;
     assert_eq!(failed.events[0].data["error"]["code"], json!(TOO_MANY_TURNS));
+    assert_eq!(
+        failed.run.ended_by, None,
+        "a run that failed at a limit ended by nothing"
+    );
+    // Told to wrap up, the same run asks once more at its limit: the store
+    // keeps the turn it asked with, and the run that completes with that
+    // answer says a limit ended it.
+    let wraps_up = RunLimits {
+        max_turns: Some(1),
+        on_limit: Some(OnLimit::WrapUp),
+        ..RunLimits::default()
+    };
+    let (at, request) = admit_with(wraps_up);
+    assert_eq!(committed(apply(stores, at, &request).await).run.limits, wraps_up);
+    let who = claimant();
+    let epoch = claim(stores, at, who).await;
+    prepare(stores, at, who, epoch).await;
+    answer(stores, at, who, epoch, calls(&[("a", "missing_tool")]), |_| allow()).await;
+    assert_eq!(snapshot(stores, at).await.wrap_up_turn, None);
+    let (plan, asked) = step(stores, at, &facts(stores, who, Some(epoch))).await;
+    let Operation::PrepareModel(last) = request_of(&plan) else {
+        panic!("asks for its last answer: {plan:?}");
+    };
+    assert!(last.wrap_up);
+    let Io::CallModel(sent) = plan.io() else {
+        panic!("calls the model");
+    };
+    assert!(sent.wrap_up);
+    assert_eq!(asked.run.ended_by, None, "nothing ended it yet");
+    let kept = snapshot(stores, at).await;
+    assert_eq!(kept.wrap_up_turn, Some(1));
+    assert_eq!(kept.limits, wraps_up);
+    // A request of that turn that isn't for the last answer is refused.
+    let mut plain = last.clone();
+    plain.wrap_up = false;
+    plain.attempt = 2;
+    plain.abandons = Some(1);
+    refuses_without_change(
+        stores,
+        at,
+        &TransitionRequest::new(
+            at.org,
+            at.ws,
+            at.run,
+            kept.control.revision,
+            owner(epoch, who, true),
+            Operation::PrepareModel(plain),
+        ),
+        Err(StoreError::Refused("a model attempt after the run's last")),
+        "an ordinary request after the wrap-up",
+    )
+    .await;
+    let done = answer(
+        stores,
+        at,
+        who,
+        epoch,
+        Reply::Text("Did one thing; one is left.".to_owned()),
+        |_| allow(),
+    )
+    .await;
+    assert_eq!(done.run.status, RunStatus::Completed);
+    assert_eq!(done.run.output.as_deref(), Some("Did one thing; one is left."));
+    assert_eq!(done.run.ended_by, Some(EndedBy::Limit));
+    assert_eq!(
+        stores
+            .runs
+            .find_run(org, a.workspace, at.run)
+            .await
+            .unwrap()
+            .unwrap()
+            .ended_by,
+        Some(EndedBy::Limit)
+    );
     // A count out of its range is never admitted.
     for (field, value) in [
         (LimitField::MaxTurns, 0),

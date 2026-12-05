@@ -1581,6 +1581,7 @@ function seedRuns(db: Db, rng: Rng, nowMs: number, specs: RunSeed[]) {
           attempts_without_usage: 0,
         },
         limits: runLimits(spec.agent),
+        ended_by: null,
         prompt_tokens: 0,
         attempts: [],
         error: null,

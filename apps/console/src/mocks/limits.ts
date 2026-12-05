@@ -24,6 +24,7 @@ export const DEPLOYMENT_LIMITS: RunLimits = {
   max_output_tokens: null,
   max_uncached_input_tokens: null,
   max_cache_read_input_tokens: null,
+  on_limit: null,
 };
 
 const FIELDS = ["max_turns", "max_output_tokens", "max_uncached_input_tokens", "max_cache_read_input_tokens"] as const;
@@ -43,13 +44,14 @@ const tokens = z
   .nullable()
   .optional();
 
-/** `limits` as a body sends it: an object of the four counts, each optional. */
+/** `limits` as a body sends it: an object of the four counts and what to do at one, each optional. */
 export const limitsInput = z.object(
   {
     max_turns: turns,
     max_output_tokens: tokens,
     max_uncached_input_tokens: tokens,
     max_cache_read_input_tokens: tokens,
+    on_limit: z.enum(["fail", "wrap_up"], "Use `fail` or `wrap_up`.").nullable().optional(),
   },
   "Send the limits as an object.",
 );
@@ -63,8 +65,9 @@ export function agentLimits(input: LimitsInput | null): RunLimits | null {
     max_output_tokens: input.max_output_tokens ?? null,
     max_uncached_input_tokens: input.max_uncached_input_tokens ?? null,
     max_cache_read_input_tokens: input.max_cache_read_input_tokens ?? null,
+    on_limit: input.on_limit ?? null,
   };
-  return FIELDS.some((field) => limits[field] !== null) ? limits : null;
+  return FIELDS.some((field) => limits[field] !== null) || limits.on_limit !== null ? limits : null;
 }
 
 /**
@@ -84,6 +87,8 @@ export function runLimits(agent: Pick<AgentRow, "limits">, input: LimitsInput = 
     if (most !== null && asked > most) throw new LimitAboveAgent(field, most);
     limits[field] = asked;
   }
+  // What to do at a limit is neither tighter nor looser: the run's own word stands.
+  limits.on_limit = input.on_limit ?? agent.limits?.on_limit ?? null;
   return limits;
 }
 

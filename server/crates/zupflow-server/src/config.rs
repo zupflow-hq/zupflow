@@ -759,6 +759,7 @@ mod tests {
         assert_eq!(
             set.run_limits,
             RunLimits {
+                on_limit: None,
                 max_turns: Some(60),
                 max_output_tokens: Some(40_000),
                 max_uncached_input_tokens: Some(500_000),

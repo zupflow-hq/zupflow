@@ -13,7 +13,9 @@
 //!   `text` block of the first user message, before the input, and never in
 //!   the system: a changed memory leaves the tools and instructions before
 //!   it cached. No recall, no block.
-//! - Tools are `{ name, description, input_schema }`.
+//! - Tools are `{ name, description, input_schema }`; a turn that may call
+//!   no tool ([`ToolChoice::None`]) sends `tool_choice: { type: none }`
+//!   with them.
 //! - Cache breakpoints (`cache_control`, the default five-minute lifetime),
 //!   never more than the four Messages takes: on the system block (on the
 //!   last tool when there are no instructions), so every run of an agent
@@ -34,7 +36,7 @@
 
 use crate::MAX_OUTPUT_TOKENS;
 use serde_json::{Map, Value, json};
-use zupflow_core::models::{Completion, Message, ModelToolCall, ProviderError, Reply, TokenUsage, Turn};
+use zupflow_core::models::{Completion, Message, ModelToolCall, ProviderError, Reply, TokenUsage, ToolChoice, Turn};
 
 fn blocks(message: &Message) -> (&'static str, Vec<Value>) {
     match message {
@@ -147,6 +149,11 @@ pub fn request(turn: &Turn<'_>) -> Value {
             mark(last);
         }
         body.insert("tools".to_owned(), Value::Array(tools));
+        // Left out, Messages lets the model choose. The tools are sent
+        // either way: they and the system stay cached.
+        if turn.tool_choice == ToolChoice::None {
+            body.insert("tool_choice".to_owned(), json!({ "type": "none" }));
+        }
     }
     Value::Object(body)
 }

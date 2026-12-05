@@ -71,6 +71,17 @@ pub enum Message {
     },
 }
 
+/// Whether a turn's answer may call tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides: text, tool calls, or both.
+    #[default]
+    Auto,
+    /// The model answers with text only, though it is sent the tools: the
+    /// last turn of a run that reached a limit and is told to wrap up.
+    None,
+}
+
 /// One turn: everything a model is sent.
 ///
 /// A run's turns only ever grow at the end: the same model, instructions,
@@ -79,6 +90,9 @@ pub enum Message {
 /// every turn's request a prefix of the next one, which providers cache.
 #[derive(Debug, Clone, Copy)]
 pub struct Turn<'a> {
+    /// Whether the model may answer with tool calls. The tools are sent
+    /// either way, so the request stays the prefix a provider cached.
+    pub tool_choice: ToolChoice,
     /// The provider's own model ID, as the run's model names it.
     pub model: &'a str,
     /// The agent's instructions, as written.
@@ -418,6 +432,7 @@ mod tests {
 
     fn check(messages: &[Message], tools: &[ToolSpec]) -> Result<(), &'static str> {
         validate_turn(&Turn {
+            tool_choice: crate::models::ToolChoice::Auto,
             model: "m",
             instructions: "",
             messages,
@@ -480,6 +495,7 @@ mod tests {
     fn holds_a_completion_to_new_unique_call_ids() {
         let messages = [user("hi"), calls(&["a"]), result("a")];
         let turn = Turn {
+            tool_choice: crate::models::ToolChoice::Auto,
             model: "m",
             instructions: "",
             messages: &messages,

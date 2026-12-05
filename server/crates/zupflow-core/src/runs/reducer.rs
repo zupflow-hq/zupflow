@@ -23,7 +23,7 @@
 //! | any other, no claim held | `Claim` under a fresh claimant, or idle while another lease or a send claim is live |
 //! | a call failed for a reconnect | `Finish` failed |
 //! | a channel run whose session's memory is gone with the session | `Finish` failed |
-//! | `NeedModel` | `PrepareModel` (offering the tools frozen at the run's first attempt, [`frozen_offer`]) + call the model; `Finish` failed at the run's turn limit, or at one of its token limits; `Yield` past the step budget |
+//! | `NeedModel` | `PrepareModel` (offering the tools frozen at the run's first attempt, [`frozen_offer`]) + call the model; `Finish` failed at the run's turn limit, or at one of its token limits, unless its limits say to wrap up: then one `PrepareModel` more, for a last answer without tool calls ([`WRAP_UP_NOTE`]); `Yield` past the step budget |
 //! | `AwaitModel` with its answer | `CommitTurn`; `RecordAnswer` then `Finish` failed for an answer no turn can be made of; `Finish` failed; `Yield` when the model is unavailable, `Finish` failed on the job's last attempt, or on a turn's second timeout |
 //! | `AwaitModel` without one | `PrepareModel` of a new attempt, the old one abandoned |
 //! | `NeedCall` | `Park`, or `AuthorizeCall` refusing a call waiting for approval whose installation went away; `AuthorizeCall` (send or refuse) + send; `Yield` past the step budget |
@@ -41,7 +41,9 @@ use crate::ids::{
 };
 use crate::memory::Audience;
 use crate::model_store::RouteState;
-use crate::models::{Completion, Message, ModelToolCall, Reply, ToolSpec, Turn, validate_completion, validate_turn};
+use crate::models::{
+    Completion, Message, ModelToolCall, Reply, ToolChoice, ToolSpec, Turn, validate_completion, validate_turn,
+};
 use crate::runs::digest::{Sha256Digest, call_digest, channel_call_digest, digest_json, memory_call_digest};
 use crate::runs::history::{NUDGE, blank};
 use crate::runs::names::{Offer, OfferedTool, ToolHost};
@@ -56,7 +58,7 @@ use crate::runs::transition::{
     WentAway, Yield, YieldReason,
 };
 use crate::runs::{
-    ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, NewRun, RunLimits, RunStatus, RunTrigger,
+    ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, NewRun, OnLimit, RunLimits, RunStatus, RunTrigger,
 };
 use crate::time::Timestamp;
 
@@ -415,6 +417,7 @@ impl Limits {
             max_output_tokens: self.max_output_tokens,
             max_uncached_input_tokens: self.max_uncached_input_tokens,
             max_cache_read_input_tokens: self.max_cache_read_input_tokens,
+            on_limit: None,
         })
     }
 }
@@ -595,12 +598,27 @@ pub struct ModelRequest {
     pub memory: Option<String>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// The run reached a limit and this is its last request: the
+    /// conversation ends with [`WRAP_UP_NOTE`], and the model is sent the
+    /// tools but may not call them ([`ToolChoice::None`]).
+    pub wrap_up: bool,
 }
+
+/// What a run that reached a limit is told with its last request, when its
+/// limits say to wrap up (`on_limit`): sent as the last user turn of that
+/// request only, and kept nowhere, so a channel run's session reads on
+/// without it.
+pub const WRAP_UP_NOTE: &str = "This run has reached its limit and can't use its tools any more. Answer now, for the last time:      say what you did, what you found, and what is left to do.";
 
 impl ModelRequest {
     /// The request as a provider takes it.
     pub fn as_turn(&self) -> Turn<'_> {
         Turn {
+            tool_choice: if self.wrap_up {
+                ToolChoice::None
+            } else {
+                ToolChoice::Auto
+            },
             model: &self.model,
             instructions: &self.instructions,
             memory: self.memory.as_deref(),
@@ -611,7 +629,7 @@ impl ModelRequest {
     }
 
     /// The SHA-256 of what the model is sent: model, instructions, recall,
-    /// conversation and tools. A request without a recall leaves it out, so
+    /// conversation, tools, and that it may call none when it may not. A request without a recall leaves it out, so
     /// it digests as it did before runs had memory.
     pub fn digest(&self) -> Sha256Digest {
         let messages: Vec<Value> = self
@@ -649,6 +667,10 @@ impl ModelRequest {
         });
         if let (Some(memory), Value::Object(fields)) = (&self.memory, &mut request) {
             fields.insert("memory".to_owned(), json!(memory));
+        }
+        // Only a wrap-up says so: every other request digests as it did.
+        if let (true, Value::Object(fields)) = (self.wrap_up, &mut request) {
+            fields.insert("tool_choice".to_owned(), json!("none"));
         }
         digest_json(MODEL_REQUEST_DOMAIN, &request)
     }
@@ -1227,11 +1249,17 @@ fn model_request(
     key_version: Option<u32>,
     (offer, memory): (&Offer, Option<&FrozenMemory>),
     steer: Option<&Steer>,
+    wrap_up: bool,
 ) -> Result<ModelRequest, AdvanceError> {
     let mut messages = conversation(snapshot)?;
     if let Some(steer) = steer {
         messages.push(Message::User {
             text: steer.text.clone(),
+        });
+    }
+    if wrap_up {
+        messages.push(Message::User {
+            text: WRAP_UP_NOTE.to_owned(),
         });
     }
     let recall = memory.and_then(|memory| sent_recall(snapshot, memory));
@@ -1244,6 +1272,7 @@ fn model_request(
         memory: recall,
         messages,
         tools: offer.specs(),
+        wrap_up,
     })
 }
 
@@ -1659,21 +1688,38 @@ impl Worker<'_> {
         // doesn't set, against what its answers took so far. Checked here,
         // between requests: the one that crosses a limit was answered, and
         // is counted.
+        if let Some((code, message)) = self.limit_reached(turn) {
+            // A run told to wrap up asks once more, for its last answer.
+            // Once it has, it asks for nothing: an answer that wasn't the
+            // last (a channel run's empty one) leaves the limit to fail it.
+            let wraps_up = self.facts.limits.of(self.snapshot).on_limit == Some(OnLimit::WrapUp);
+            if wraps_up && self.snapshot.wrap_up_turn.is_none() {
+                return self.prepare(turn, None, true);
+            }
+            return Ok(self.fail(code, message));
+        }
+        self.prepare(turn, None, false)
+    }
+
+    /// The limit the run has reached before asking for `turn`, if any, as
+    /// the failure it ends with: its turns, then its tokens.
+    fn limit_reached(&self, turn: u32) -> Option<(&'static str, String)> {
         let limits = self.facts.limits.of(self.snapshot);
         let limit = limits.max_turns.unwrap_or(self.facts.limits.max_turns);
         if turn >= limit {
-            return Ok(self.fail(
+            return Some((
                 TOO_MANY_TURNS,
                 format!("The agent took {limit} turns without finishing. Start a run with a narrower request."),
             ));
         }
-        if let Some(message) = token_limit_reached(&limits, &self.snapshot.usage) {
-            return Ok(self.fail(TOKEN_LIMIT, message));
-        }
-        self.prepare(turn, None)
+        token_limit_reached(&limits, &self.snapshot.usage).map(|message| (TOKEN_LIMIT, message))
     }
 
-    fn prepare(&self, turn: u32, abandons: Option<u32>) -> Result<Plan, AdvanceError> {
+    /// `wrap_up`: the run reached a limit, and `turn` is the one it asks
+    /// for its last answer with. A turn's later attempts are what its
+    /// first was.
+    fn prepare(&self, turn: u32, abandons: Option<u32>, wrap_up: bool) -> Result<Plan, AdvanceError> {
+        let wrap_up = wrap_up || self.snapshot.wrap_up_turn == Some(turn);
         // Frozen at the first attempt: a fresh offer, and the memory read
         // with it, are for that one only. What's frozen is what's sent.
         let (offer, memory) = match frozen_offer(self.snapshot) {
@@ -1743,6 +1789,7 @@ impl Worker<'_> {
             key_version,
             (offer, memory.as_ref()),
             steer,
+            wrap_up,
         )?;
         validate_turn(&request.as_turn()).map_err(|_| AdvanceError::InvalidFact("a model request no model takes"))?;
         let operation = Operation::PrepareModel(PrepareModel {
@@ -1754,6 +1801,7 @@ impl Worker<'_> {
             memory,
             key_version,
             steer: steer.cloned(),
+            wrap_up,
         });
         Ok(self.apply(self.keeps(), operation, Io::CallModel(request)))
     }
@@ -1804,7 +1852,7 @@ impl Worker<'_> {
         let Some(answer) = &self.facts.model else {
             // Its worker stopped before committing an answer: ask again,
             // under a new attempt, and mark this one abandoned.
-            return self.prepare(turn, Some(attempt));
+            return self.prepare(turn, Some(attempt), false);
         };
         if (answer.turn, answer.attempt) != (turn, attempt) {
             return Err(AdvanceError::InvalidFact("an answer to another model attempt"));
@@ -1817,6 +1865,7 @@ impl Worker<'_> {
             None,
             (&prepared.offer, frozen_memory(self.snapshot).as_ref()),
             None,
+            self.snapshot.wrap_up_turn == Some(turn),
         )?;
         if request.digest() != prepared.request_digest {
             return Err(AdvanceError::InvalidSnapshot(
@@ -1876,7 +1925,11 @@ impl Worker<'_> {
             }
             ModelResult::Answered(completion) => completion,
         };
-        if validate_completion(&request.as_turn(), completion).is_err() {
+        // The last answer of a run that reached a limit calls no tool: one
+        // that does, from a provider that didn't hold it to that, is no
+        // answer, and the limit fails the run.
+        let past_limit = request.wrap_up && matches!(completion.reply, Reply::ToolCalls { .. });
+        if past_limit || validate_completion(&request.as_turn(), completion).is_err() {
             // The provider answered, and counted it: its tokens are kept
             // with the attempt before the run fails.
             if prepared.usage.is_none() {
@@ -1889,6 +1942,9 @@ impl Worker<'_> {
                         usage: Usage::from(completion.usage),
                     },
                 ));
+            }
+            if let (true, Some((code, message))) = (past_limit, self.limit_reached(turn)) {
+                return Ok(self.fail(code, message));
             }
             return Ok(self.fail(
                 MODEL_FAILED,

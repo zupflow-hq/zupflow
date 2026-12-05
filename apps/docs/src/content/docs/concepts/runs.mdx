@@ -109,6 +109,8 @@ New codes can be added; treat one you don't know as you treat `model_failed`. Wh
 
 A run starts with [its agent's limits](/concepts/agents/#limits) on turns and tokens, and the deployment's defaults for the counts the agent leaves unset. Its `limits` show what it started with, and stay as they are whatever the agent's become. A run that reaches one fails with `too_many_turns` or `token_limit`; its `usage` says what it had taken by then.
 
+A run whose limits say `on_limit: "wrap_up"` [ends with an answer](/concepts/agents/#ending-with-an-answer) instead: it completes, with `ended_by: "limit"` and the last answer it gave as its `output`. `ended_by` is `null` for every other run.
+
 ## Approvals
 
 When a call needs approval, the run pauses with `waiting_for_approval`, records `approval.requested` with the call's ID and arguments, and Zupflow sends the `run.waiting_for_approval` webhook. Your product shows the person what the agent wants to do; your backend sends the decision:

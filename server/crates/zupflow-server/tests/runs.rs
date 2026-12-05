@@ -279,6 +279,22 @@ impl Setup {
         body["data"].clone()
     }
 
+    async fn attempts(&self, run: &str) -> Vec<Value> {
+        let (status, body) = self
+            .server
+            .send(
+                call(
+                    "alice",
+                    Method::GET,
+                    format!("/v1/workspaces/{}/runs/{run}/attempts", self.sandbox),
+                )
+                .naming(&self.org),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"].as_array().unwrap().clone()
+    }
+
     async fn events(&self, run: &str) -> Vec<Value> {
         let (status, body) = self
             .server
@@ -1007,6 +1023,14 @@ async fn lists_runs_within_their_workspace_and_organization() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// `ended_by` of a run that answers at once, well inside its limits.
+async fn done_of_its_own(setup: &Setup) -> Value {
+    let run = setup.run("hello there").await;
+    let done = setup.get(&run).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    done["ended_by"].clone()
+}
+
 #[tokio::test]
 async fn holds_a_run_to_its_agents_limits_and_to_its_own() {
     let setup = setup().await;
@@ -1048,6 +1072,7 @@ async fn holds_a_run_to_its_agents_limits_and_to_its_own() {
         "max_output_tokens": null,
         "max_uncached_input_tokens": null,
         "max_cache_read_input_tokens": null,
+        "on_limit": null,
     });
     let with = |more: Value| {
         let mut limits = no_tokens.clone();
@@ -1101,6 +1126,45 @@ async fn holds_a_run_to_its_agents_limits_and_to_its_own() {
     );
     assert!(failed["usage"]["output_tokens"].as_u64().unwrap() >= 1);
     assert_eq!(failed["usage"]["model_attempts"], 1);
+    assert_eq!(failed["ended_by"], Value::Null, "a run that failed ended by nothing");
+    // Told to wrap up, a run at its limit asks its model once more, for a
+    // last answer without tools, and completes with that.
+    for limits in [
+        json!({ "max_turns": 1, "on_limit": "wrap_up" }),
+        json!({ "max_turns": 5, "max_output_tokens": 1, "on_limit": "wrap_up" }),
+    ] {
+        assert_eq!(limit(limits.clone()).await, with(limits.clone()));
+        let wrapped = setup.run(&two_turns).await;
+        let done = setup.get(&wrapped).await;
+        assert_eq!(
+            (done["status"].as_str(), done["ended_by"].as_str(), &done["error"]),
+            (Some("completed"), Some("limit"), &Value::Null),
+            "{done}"
+        );
+        assert_eq!(done["limits"], with(limits));
+        // The scripted model repeats what it was last told: the note.
+        assert!(
+            done["output"]
+                .as_str()
+                .unwrap()
+                .contains("This run has reached its limit"),
+            "{done}"
+        );
+        assert_eq!(done["usage"]["model_attempts"], 2, "the first request, and the last");
+        assert_eq!(done["usage"]["tool_calls"], 1, "the last answer called nothing");
+        let attempts = setup.attempts(&wrapped).await;
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|a| (a["turn"].as_u64(), a["committed"].as_bool()))
+                .collect::<Vec<_>>(),
+            [(Some(0), Some(true)), (Some(1), Some(true))]
+        );
+        assert_eq!(setup.events(&wrapped).await.last().unwrap()["type"], "run.completed");
+    }
+    // A run that ends before its limit ended of its own.
+    assert_eq!(done_of_its_own(&setup).await, Value::Null);
+    limit(json!({ "max_turns": 5, "max_output_tokens": 1 })).await;
     // A run that ends in one answer never meets the limit it would pass.
     let short = setup.run("hello there").await;
     assert_eq!(setup.get(&short).await["status"], "completed");
@@ -1147,6 +1211,8 @@ async fn holds_a_run_to_its_agents_limits_and_to_its_own() {
             json!({ "max_cache_read_input_tokens": -1 }),
             "limits.max_cache_read_input_tokens",
         ),
+        (json!({ "on_limit": "stop" }), "limits.on_limit"),
+        (json!({ "on_limit": true }), "limits.on_limit"),
         (json!("tight"), "limits"),
         (Value::Null, "limits"),
     ] {

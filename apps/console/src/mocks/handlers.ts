@@ -2693,6 +2693,7 @@ export function createHandlers(apiBase: string) {
             attempts_without_usage: 0,
           },
           limits,
+          ended_by: null,
           prompt_tokens: 0,
           attempts: [],
           error: null,

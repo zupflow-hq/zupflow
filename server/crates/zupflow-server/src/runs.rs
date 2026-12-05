@@ -100,6 +100,9 @@ struct RunView {
     /// What it may take: the limits it was admitted with, and the
     /// deployment's defaults for the counts it doesn't set.
     limits: RunLimits,
+    /// `limit` for a run that completed with the last answer it was asked
+    /// for at a limit; null otherwise.
+    ended_by: Option<zupflow_core::runs::EndedBy>,
     error: Option<RunFailure>,
     created_at: Timestamp,
     started_at: Option<Timestamp>,
@@ -121,6 +124,7 @@ fn run_view(run: Run, defaults: &Limits) -> RunView {
         output: run.output,
         usage: run.usage,
         limits: run.limits.or(run_limits::defaults(defaults)),
+        ended_by: run.ended_by,
         error: run.error,
         created_at: run.created_at,
         started_at: run.started_at,

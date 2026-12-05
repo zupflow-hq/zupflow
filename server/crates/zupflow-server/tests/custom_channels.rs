@@ -343,7 +343,7 @@ async fn starts_a_chats_run_with_its_agents_limits_as_they_are_then() {
         }
     };
     let dm = json!({ "id": "dm-ana", "kind": "dm" });
-    limit(json!({ "max_turns": 7, "max_output_tokens": 50_000 })).await;
+    limit(json!({ "max_turns": 7, "max_output_tokens": 50_000, "on_limit": "wrap_up" })).await;
     chat.tell(message("d-1", dm.clone(), "hello there", false)).await;
     chat.work().await;
     // Loosened before the next message: the first run keeps what it
@@ -364,6 +364,7 @@ async fn starts_a_chats_run_with_its_agents_limits_as_they_are_then() {
             "max_output_tokens": 50_000,
             "max_uncached_input_tokens": null,
             "max_cache_read_input_tokens": null,
+            "on_limit": "wrap_up",
         })
     );
     assert_eq!(
@@ -373,6 +374,7 @@ async fn starts_a_chats_run_with_its_agents_limits_as_they_are_then() {
             "max_output_tokens": null,
             "max_uncached_input_tokens": null,
             "max_cache_read_input_tokens": null,
+            "on_limit": null,
         })
     );
     assert_eq!(

@@ -4825,6 +4825,19 @@
           "limits": {
             "$ref": "#/components/schemas/RunLimits"
           },
+          "ended_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "limit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "error": {
             "anyOf": [
               {
@@ -4876,6 +4889,7 @@
           "output",
           "usage",
           "limits",
+          "ended_by",
           "error",
           "created_at",
           "started_at",
@@ -5073,6 +5087,19 @@
           "limits": {
             "$ref": "#/components/schemas/RunLimits"
           },
+          "ended_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "limit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "error": {
             "anyOf": [
               {
@@ -5121,6 +5148,7 @@
           "output",
           "usage",
           "limits",
+          "ended_by",
           "error",
           "created_at",
           "started_at",
@@ -6543,13 +6571,29 @@
               }
             ],
             "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+          },
+          "on_limit": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fail",
+                  "wrap_up"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a run does at a limit: `fail`, or `wrap_up` to end with one last answer. `null` is `fail`."
           }
         },
         "required": [
           "max_turns",
           "max_output_tokens",
           "max_uncached_input_tokens",
-          "max_cache_read_input_tokens"
+          "max_cache_read_input_tokens",
+          "on_limit"
         ]
       },
       "RunUsage": {
@@ -12526,6 +12570,21 @@
                               }
                             ],
                             "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                          },
+                          "on_limit": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "fail",
+                                  "wrap_up"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "What a run does at a limit: `fail`, or `wrap_up` to end with one last answer. `null` is `fail`."
                           }
                         }
                       },
@@ -12796,6 +12855,21 @@
                               }
                             ],
                             "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                          },
+                          "on_limit": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "fail",
+                                  "wrap_up"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "What a run does at a limit: `fail`, or `wrap_up` to end with one last answer. `null` is `fail`."
                           }
                         }
                       },
@@ -13321,7 +13395,7 @@
                     ]
                   },
                   "limits": {
-                    "description": "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's.",
+                    "description": "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's. `on_limit` is the run's own to choose, either way.",
                     "type": "object",
                     "properties": {
                       "max_turns": {
@@ -13375,6 +13449,21 @@
                           }
                         ],
                         "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                      },
+                      "on_limit": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "fail",
+                              "wrap_up"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "What a run does at a limit: `fail`, or `wrap_up` to end with one last answer. `null` is `fail`."
                       }
                     }
                   }

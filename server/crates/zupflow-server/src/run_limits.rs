@@ -4,13 +4,14 @@
 //! ([`crate::config::Config::run_limits`]).
 //!
 //! `limits` is an object of up to four counts, each a whole number in its
-//! range or `null`; a count left out is `null`. One out of range, or of
+//! range or `null`, and `on_limit`, what a run does at one (`fail`, which
+//! `null` means too, or `wrap_up`); a field left out is `null`. One out of range, or of
 //! another shape, is refused where it is (`fields["limits.max_turns"]`),
 //! and anything but an object as `limits` itself.
 
 use serde_json::Value;
 use zupflow_core::runs::reducer::Limits;
-use zupflow_core::runs::{LimitField, RunLimits};
+use zupflow_core::runs::{LimitField, OnLimit, RunLimits};
 
 use crate::input::{Fields, Object};
 
@@ -53,6 +54,13 @@ pub(crate) fn sent_limits(body: &Object, fields: &mut Fields) -> SentLimits {
             ),
         }
     }
+    match object.get("on_limit") {
+        None | Some(Value::Null) => {}
+        Some(value) => match value.as_str().and_then(OnLimit::parse) {
+            Some(on_limit) => limits.on_limit = Some(on_limit),
+            None => fields.invalid("limits.on_limit", "Use `fail` or `wrap_up`."),
+        },
+    }
     SentLimits::Set(limits)
 }
 
@@ -64,6 +72,7 @@ pub(crate) fn defaults(limits: &Limits) -> RunLimits {
         max_output_tokens: limits.max_output_tokens,
         max_uncached_input_tokens: limits.max_uncached_input_tokens,
         max_cache_read_input_tokens: limits.max_cache_read_input_tokens,
+        on_limit: None,
     }
 }
 

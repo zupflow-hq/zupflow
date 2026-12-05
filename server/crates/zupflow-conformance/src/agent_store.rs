@@ -185,6 +185,7 @@ async fn keeps_an_agents_limits_as_set(stores: &Stores<'_>, prepare: &Prepare) {
     let plain = create(stores, &t, "Unlimited").await;
     assert_eq!(plain.limits, RunLimits::default(), "none unless set");
     let from_the_start = RunLimits {
+        on_limit: Some(zupflow_core::runs::OnLimit::WrapUp),
         max_turns: Some(500),
         max_output_tokens: Some(1),
         max_uncached_input_tokens: None,

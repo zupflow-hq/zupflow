@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use zupflow_basic::scripted_providers::catalog;
 use zupflow_core::model_providers::{CatalogError, ModelProviderCatalog, ProviderKey, ProviderKind};
 use zupflow_core::models::{
-    Message, ModelProvider, ModelToolCall, ProviderAccess, ProviderError, Reply, TokenUsage, ToolSpec, Turn,
+    Message, ModelProvider, ModelToolCall, ProviderAccess, ProviderError, Reply, TokenUsage, ToolChoice, ToolSpec, Turn,
 };
 use zupflow_core::outbound::Method;
 
@@ -95,11 +95,22 @@ async fn ask_model(
     model: &str,
     messages: &[Message],
 ) -> Result<Completion, ProviderError> {
+    ask_choosing(provider, kind, model, messages, ToolChoice::Auto).await
+}
+
+async fn ask_choosing(
+    provider: &HttpModelProvider,
+    kind: ProviderKind,
+    model: &str,
+    messages: &[Message],
+    tool_choice: ToolChoice,
+) -> Result<Completion, ProviderError> {
     let tools = tools();
     provider
         .complete(
             &ProviderAccess { kind, key: &key() },
             &Turn {
+                tool_choice,
                 model,
                 instructions: "Be brief.",
                 messages,
@@ -274,6 +285,43 @@ async fn names_one_model_through_openrouter_and_caps_every_turn() {
     let sent = fake.turns().pop().unwrap();
     assert_eq!(sent.body["max_completion_tokens"], json!(MAX_OUTPUT_TOKENS));
     assert_eq!(sent.body.get("max_tokens"), None);
+}
+
+/// A turn that may call no tool says so as each provider reads it, with the
+/// tools still sent, and is answered in text though it asks for a call.
+#[tokio::test]
+async fn tells_every_provider_when_a_turn_may_call_no_tool() {
+    let asks_for_a_call = [Message::User {
+        text: "call work_create_task {\"title\":\"Ship\"}".to_owned(),
+    }];
+    for (kind, model, none) in [
+        (ProviderKind::OpenAi, model(ProviderKind::OpenAi), json!("none")),
+        (ProviderKind::OpenRouter, model(ProviderKind::OpenRouter), json!("none")),
+        (ProviderKind::OpenRouter, "anthropic/claude-sonnet-4.5", json!("none")),
+        (
+            ProviderKind::Anthropic,
+            model(ProviderKind::Anthropic),
+            json!({ "type": "none" }),
+        ),
+    ] {
+        let (fake, provider, _) = fake();
+        let called = ask_model(&provider, kind, model, &asks_for_a_call).await.unwrap();
+        assert!(matches!(called.reply, Reply::ToolCalls { .. }), "{kind:?} {model}");
+        let chosen = fake.turns().pop().unwrap().body;
+        let answer = ask_choosing(&provider, kind, model, &asks_for_a_call, ToolChoice::None)
+            .await
+            .unwrap();
+        assert!(matches!(answer.reply, Reply::Text(_)), "{kind:?} {model}: {answer:?}");
+        let body = fake.turns().pop().unwrap().body;
+        assert_eq!(body["tool_choice"], none, "{kind:?} {model}");
+        assert_eq!(body["tools"], chosen["tools"], "the tools are sent as they were");
+        assert_eq!(body["messages"], chosen["messages"]);
+        if kind == ProviderKind::Anthropic {
+            assert_eq!(chosen.get("tool_choice"), None, "left out, the model chooses");
+        } else {
+            assert_eq!(chosen["tool_choice"], "auto");
+        }
+    }
 }
 
 #[tokio::test]
@@ -851,6 +899,7 @@ async fn refuses_a_breakpoint_where_the_provider_would() {
     let body = chat::request(
         ProviderKind::OpenRouter,
         &Turn {
+            tool_choice: zupflow_core::models::ToolChoice::Auto,
             model: "anthropic/claude-sonnet-4.5",
             instructions: "Be brief.",
             messages: &conversation,

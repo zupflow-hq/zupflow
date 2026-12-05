@@ -60,6 +60,23 @@ A run that reaches a token limit fails `token_limit`, with a message naming the 
 - **A count left out, or `null`, takes the deployment's default**: its turn limit (`ZUPFLOW_MAX_TURNS`), and for tokens whatever it sets, which may be none. `limits: null` clears them all. Sending `limits` replaces the whole set.
 - **A run keeps the limits it started with.** Changing an agent's limits changes its next runs, never one under way. A run's `limits` show what it was started with.
 
+### Ending with an answer
+
+A run that reaches a limit fails, and whoever asked gets nothing. `on_limit: "wrap_up"` has it end with an answer instead:
+
+```ts
+await zupflow.agents.update(workspaceId, agent.id, {
+  limits: { max_turns: 40, on_limit: "wrap_up" },
+});
+```
+
+At the limit the run asks its model once more. The request carries the same tools, which the model may not call, and a short fixed note that the run has reached its limit and should say what it did, what it found and what is left. The run then completes with that answer as its `output`, and its `ended_by` is `limit`, so your product can tell an answer the agent chose to give from one it was asked for at the end.
+
+- **The last request is past the limit, and counted.** A run that wraps up takes one request more than its limits allow. Leave room for it.
+- **`fail` is the default**, and what `null` means. A run can be started with its own `on_limit`, whatever its agent's.
+- **A last answer that doesn't end the run fails it at the limit**, as without `wrap_up`: a provider that calls a tool all the same, or a channel run that answers with nothing.
+- **A channel run posts its last answer** to the conversation, like any other.
+
 One run can be held tighter than its agent, never looser:
 
 ```ts

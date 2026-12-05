@@ -37,6 +37,7 @@ fn user(text: &str) -> Message {
 
 fn turn<'a>(model: &'a str, messages: &'a [Message], tools: &'a [ToolSpec]) -> Turn<'a> {
     Turn {
+        tool_choice: zupflow_core::models::ToolChoice::Auto,
         model,
         instructions: "Be brief.",
         messages,

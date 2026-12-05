@@ -797,6 +797,7 @@ mod tests {
         let specs = built.offer.specs();
         let messages = [crate::models::Message::User { text: "hi".to_owned() }];
         let turn = crate::models::Turn {
+            tool_choice: crate::models::ToolChoice::Auto,
             model: "m",
             instructions: "",
             messages: &messages,

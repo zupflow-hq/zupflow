@@ -518,7 +518,19 @@ impl FakeProviders {
             };
         }
         let key = ProviderKey::new(key.to_owned());
+        // `none` as each API spells it; anything else lets the model choose.
+        let no_tools = match kind {
+            ProviderKind::Anthropic => body.pointer("/tool_choice/type").and_then(Value::as_str) == Some("none"),
+            ProviderKind::OpenAi | ProviderKind::OpenRouter => {
+                body.get("tool_choice").and_then(Value::as_str) == Some("none")
+            }
+        };
         let turn = Turn {
+            tool_choice: if no_tools {
+                zupflow_core::models::ToolChoice::None
+            } else {
+                zupflow_core::models::ToolChoice::Auto
+            },
             model: &model,
             instructions: &instructions,
             messages: &messages,

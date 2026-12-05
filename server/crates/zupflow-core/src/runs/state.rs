@@ -540,6 +540,10 @@ pub struct Snapshot {
     /// The limits the run was admitted with; a count it doesn't set follows
     /// the worker's own ([`super::reducer::Limits`]).
     pub limits: RunLimits,
+    /// The turn the run asked for its last answer with, once it reached a
+    /// limit that says to wrap up: that turn's requests carry the note and
+    /// may call no tool, and the run asks for no turn after it.
+    pub wrap_up_turn: Option<u32>,
     /// A channel run's session; `None` for any other run.
     pub session: Option<SessionContext>,
     /// The reason a channel run gave `stay_silent`, once it did: it ends

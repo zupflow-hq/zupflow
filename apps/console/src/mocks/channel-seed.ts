@@ -361,6 +361,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     output,
     usage: runUsage,
     limits: runLimits(agent),
+    ended_by: null,
     error: null,
     created_at: at(agoMs),
     started_at: at(agoMs - 600),

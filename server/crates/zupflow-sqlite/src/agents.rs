@@ -26,7 +26,7 @@ use zupflow_core::audit::Audit;
 use zupflow_core::ids::{AgentId, AppId, GrantId, InstallationId, MemoryTypeId, ModelId, OrganizationId, WorkspaceId};
 use zupflow_core::memory::{AgentMemory, Forget};
 use zupflow_core::policy::{AppToolLevel, GrantLevels, NewToolLevel, PolicySettings, ToolLevel};
-use zupflow_core::runs::{LimitField, RunLimits};
+use zupflow_core::runs::{LimitField, OnLimit, RunLimits};
 use zupflow_core::time::Timestamp;
 
 use crate::Database;
@@ -68,7 +68,7 @@ macro_rules! agent_select {
     () => {
         "SELECT a.id, a.organization_id, a.workspace_id, a.name, a.description, a.model_id, a.memory, \
          a.memory_type_id, a.max_turns, a.max_output_tokens, a.max_uncached_input_tokens, \
-         a.max_cache_read_input_tokens, a.instructions, a.status, a.created_at, a.updated_at, \
+         a.max_cache_read_input_tokens, a.on_limit, a.instructions, a.status, a.created_at, a.updated_at, \
          (SELECT count(*) FROM agent_grants g \
           WHERE g.organization_id = ?1 AND g.workspace_id = ?2 AND g.agent_id = a.id) AS grant_count \
          FROM agents a WHERE a.organization_id = ?1 AND a.workspace_id = ?2"
@@ -130,9 +130,10 @@ const UPDATE_GRANT: &str = concat!(
     grant_columns!()
 );
 
-/// The four limits a row holds (an agent's, or a run's), from its columns
-/// `max_turns`, `max_output_tokens`, `max_uncached_input_tokens` and
-/// `max_cache_read_input_tokens`: `None` where a column is NULL.
+/// The limits a row holds (an agent's, or a run's), from its columns
+/// `max_turns`, `max_output_tokens`, `max_uncached_input_tokens`,
+/// `max_cache_read_input_tokens` and `on_limit`: `None` where a column is
+/// NULL.
 pub(crate) fn limits_from(row: &SqliteRow) -> Result<RunLimits, &'static str> {
     let mut limits = RunLimits::default();
     for field in LimitField::ALL {
@@ -143,6 +144,11 @@ pub(crate) fn limits_from(row: &SqliteRow) -> Result<RunLimits, &'static str> {
             .transpose()?;
         limits.set(field, value);
     }
+    limits.on_limit = row
+        .try_get::<Option<String>, _>("on_limit")
+        .map_err(|_| "a limit that can't be read")?
+        .map(|value| OnLimit::parse(&value).ok_or("what a run does at a limit"))
+        .transpose()?;
     Ok(limits)
 }
 
@@ -402,8 +408,8 @@ impl AgentStore for SqliteAgentStore {
         sqlx::query(
             "INSERT INTO agents (id, organization_id, workspace_id, name, description, model_id, memory, \
              memory_type_id, max_turns, max_output_tokens, max_uncached_input_tokens, \
-             max_cache_read_input_tokens, instructions, status, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+             max_cache_read_input_tokens, on_limit, instructions, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
         )
         .bind(agent_id.uuid())
         .bind(organization_id.uuid())
@@ -417,6 +423,7 @@ impl AgentStore for SqliteAgentStore {
         .bind(limit_column(&agent.limits, LimitField::MaxOutputTokens))
         .bind(limit_column(&agent.limits, LimitField::MaxUncachedInputTokens))
         .bind(limit_column(&agent.limits, LimitField::MaxCacheReadInputTokens))
+        .bind(agent.limits.on_limit.map(OnLimit::as_str))
         .bind(&agent.instructions)
         .bind(now)
         .bind(now)
@@ -480,6 +487,7 @@ impl AgentStore for SqliteAgentStore {
              max_output_tokens = CASE WHEN ? THEN ? ELSE max_output_tokens END, \
              max_uncached_input_tokens = CASE WHEN ? THEN ? ELSE max_uncached_input_tokens END, \
              max_cache_read_input_tokens = CASE WHEN ? THEN ? ELSE max_cache_read_input_tokens END, \
+             on_limit = CASE WHEN ? THEN ? ELSE on_limit END, \
              instructions = coalesce(?, instructions), \
              status = coalesce(?, status), updated_at = ? WHERE organization_id = ? AND workspace_id = ? AND id = ?",
         )
@@ -499,6 +507,8 @@ impl AgentStore for SqliteAgentStore {
         .bind(sent_limit(LimitField::MaxUncachedInputTokens))
         .bind(changes.limits.is_some())
         .bind(sent_limit(LimitField::MaxCacheReadInputTokens))
+        .bind(changes.limits.is_some())
+        .bind(changes.limits.and_then(|limits| limits.on_limit).map(OnLimit::as_str))
         .bind(changes.instructions.as_deref())
         .bind(changes.status.map(AgentStatus::as_str))
         .bind(Timestamp::now().millis())

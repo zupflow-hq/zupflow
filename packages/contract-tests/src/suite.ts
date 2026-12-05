@@ -2547,12 +2547,14 @@ export function contractSuite(target: Target) {
       it("holds an agent's runs to its limits, and a run tighter still, never looser", async () => {
         const qa = fx.workspaces.qaPlayground.id;
         const developer = as("developer");
-        const none = { max_turns: null, max_output_tokens: null, max_uncached_input_tokens: null };
+        const none = { max_turns: null, max_output_tokens: null, max_uncached_input_tokens: null, on_limit: null };
         const agent = await developer.agents.create(qa, { name: "Limited", description: "", instructions: "" });
         expect(agent.limits).toBeNull();
         // With none of its own, a run takes the deployment's: a turn limit, and whatever it sets for tokens.
         const plain = await owner.runs.create(qa, agent.id, { input: "hi" });
         expect(plain.limits.max_turns).toBeGreaterThanOrEqual(1);
+        // Told nothing, a run fails at a limit, and a run that hasn't completed was ended by nothing.
+        expect([plain.limits.on_limit, plain.ended_by]).toEqual([null, null]);
         await owner.runs.cancel(qa, plain.id);
         const born = await developer.agents.create(qa, {
           name: "Limited from the start",
@@ -2588,6 +2590,31 @@ export function contractSuite(target: Target) {
           limits: { max_turns: 1, max_output_tokens: output, max_uncached_input_tokens: null },
         });
         expect(tighter.limits).toEqual({ ...plain.limits, max_turns: 1, max_output_tokens: output });
+        // What a run does at a limit is its agent's word, or its own, which is neither tighter nor looser.
+        const wrapping = await developer.agents.update(qa, agent.id, {
+          limits: { max_turns: turns, max_output_tokens: output, on_limit: "wrap_up" },
+        });
+        expect(wrapping.limits).toEqual({ ...set, on_limit: "wrap_up" });
+        const wraps = await owner.runs.create(qa, agent.id, { input: "hi" });
+        expect(wraps.limits.on_limit).toBe("wrap_up");
+        const fails = await owner.runs.create(qa, agent.id, { input: "hi", limits: { on_limit: "fail" } });
+        expect(fails.limits).toEqual({ ...wraps.limits, on_limit: "fail" });
+        expect(
+          (await developer.agents.update(qa, agent.id, { limits: { max_turns: turns, max_output_tokens: output } }))
+            .limits,
+        ).toEqual(set);
+        expect(
+          (await owner.runs.create(qa, agent.id, { input: "hi", limits: { on_limit: "wrap_up" } })).limits.on_limit,
+        ).toBe("wrap_up");
+        expect((await owner.runs.get(qa, wraps.id)).limits.on_limit).toBe("wrap_up");
+        // An agent that says only that holds limits of its own.
+        const only = await developer.agents.create(qa, {
+          name: "Wraps up",
+          description: "",
+          instructions: "",
+          limits: { on_limit: "wrap_up" },
+        });
+        expect(only.limits).toEqual({ ...none, max_cache_read_input_tokens: null, on_limit: "wrap_up" });
         // Never looser: each count above the agent's is refused, naming it, and nothing starts.
         const before = (await owner.runs.list(qa, { agent_id: agent.id })).pagination.total;
         for (const [limits, field] of [
@@ -2623,6 +2650,8 @@ export function contractSuite(target: Target) {
           [{ max_output_tokens: 0 }, "limits.max_output_tokens"],
           [{ max_uncached_input_tokens: -5 }, "limits.max_uncached_input_tokens"],
           [{ max_cache_read_input_tokens: 2 ** 53 }, "limits.max_cache_read_input_tokens"],
+          [{ on_limit: "stop" }, "limits.on_limit"],
+          [{ on_limit: true }, "limits.on_limit"],
           ["many", "limits"],
           [[1, 2], "limits"],
         ] as const) {

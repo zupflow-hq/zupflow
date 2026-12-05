@@ -11,7 +11,8 @@
 //!   input's, and never in the system message: a changed memory leaves the
 //!   tools and instructions before it cached. No recall, no part, and the
 //!   message is as it would be without memory.
-//! - Tools are `function` tools, offered with `tool_choice: auto`.
+//! - Tools are `function` tools, offered with `tool_choice: auto`, or
+//!   `none` for a turn that may call no tool ([`ToolChoice::None`]).
 //! - Caching: OpenAI caches a prompt's prefix on its own, and OpenRouter
 //!   does for most hosts; both are sent the turn's `prompt_cache_key`
 //!   (OpenAI routes by it, OpenRouter keeps a key's turns on one host), so
@@ -44,7 +45,7 @@
 use crate::MAX_OUTPUT_TOKENS;
 use serde_json::{Map, Value, json};
 use zupflow_core::model_providers::ProviderKind;
-use zupflow_core::models::{Completion, Message, ModelToolCall, ProviderError, Reply, TokenUsage, Turn};
+use zupflow_core::models::{Completion, Message, ModelToolCall, ProviderError, Reply, TokenUsage, ToolChoice, Turn};
 
 /// Whether a refusal's body is OpenRouter saying it has no such model
 /// (`{"error": {"message": "<model> is not a valid model ID"}}`), as it
@@ -216,7 +217,12 @@ pub fn request(kind: ProviderKind, turn: &Turn<'_>) -> Value {
             })
             .collect();
         body.insert("tools".to_owned(), Value::Array(tools));
-        body.insert("tool_choice".to_owned(), json!("auto"));
+        // The tools are sent either way, so the prompt before them stays cached.
+        let choice = match turn.tool_choice {
+            ToolChoice::Auto => "auto",
+            ToolChoice::None => "none",
+        };
+        body.insert("tool_choice".to_owned(), json!(choice));
     }
     let cap = match kind {
         ProviderKind::OpenRouter => "max_tokens",

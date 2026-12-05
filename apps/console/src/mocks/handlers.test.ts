@@ -3994,7 +3994,12 @@ describe("model providers", () => {
           db().grants.some((g) => g.workspace_id === sandbox.id && g.agent_id === a.id),
       ),
     );
-    type Sent = { max_turns?: number; max_output_tokens?: number; max_cache_read_input_tokens?: number };
+    type Sent = {
+      max_turns?: number;
+      max_output_tokens?: number;
+      max_cache_read_input_tokens?: number;
+      on_limit?: "fail" | "wrap_up";
+    };
     // The mock's model doesn't answer one run in twenty, whichever a run's id makes it: such a run is started again.
     const drive = async (limits: Sent) => {
       for (let tries = 0; ; tries++) {
@@ -4038,7 +4043,32 @@ describe("model providers", () => {
     expect(cached.usage.cache_read_input_tokens).toBeGreaterThanOrEqual(1);
     // Under its limits, the same run finishes.
     const roomy = await drive({ max_turns: 20, max_output_tokens: 1_000_000 });
-    expect(roomy.status).toBe("completed");
+    expect([roomy.status, roomy.ended_by]).toEqual(["completed", null]);
+    // Told to wrap up, a run at a limit asks once more and completes with that answer: one request past the limit.
+    const { WRAPPED_UP } = await import("./runner");
+    for (const limits of [
+      { max_turns: 1, on_limit: "wrap_up" },
+      { max_output_tokens: 1, on_limit: "wrap_up" },
+    ] as const) {
+      const wrapped = await drive(limits);
+      expect([wrapped.status, wrapped.ended_by, wrapped.error, wrapped.output]).toEqual([
+        "completed",
+        "limit",
+        null,
+        WRAPPED_UP,
+      ]);
+      expect(wrapped.attempts.map((a) => [a.turn, a.committed])).toEqual([
+        [0, true],
+        [1, true],
+      ]);
+      expect(wrapped.usage.model_attempts).toBe(2);
+      expect(
+        timelineOf(db(), wrapped)
+          .slice(-3)
+          .map((event) => event.type),
+      ).toEqual(["model.answered", "message.assistant", "run.completed"]);
+      expect((await owner.runs.get(sandbox.id, wrapped.id)).ended_by).toBe("limit");
+    }
     await owner.agents.update(sandbox.id, granted.id, { limits: null });
   });
 

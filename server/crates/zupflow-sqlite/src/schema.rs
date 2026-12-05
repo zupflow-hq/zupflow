@@ -1424,7 +1424,8 @@ async fn keeps_runs_their_calls_and_attempts_through_migration_0040() {
             .filter(|column| !columns.contains(column))
             .collect();
         let expected: &[&str] = match table {
-            // 0040's, then the limits 0044 gives a run.
+            // 0040's, then the limits 0044 gives a run, and what 0046
+            // keeps of a run that wraps up at one.
             "runs" => &[
                 "memory",
                 "memory_type_id",
@@ -1434,6 +1435,8 @@ async fn keeps_runs_their_calls_and_attempts_through_migration_0040() {
                 "max_output_tokens",
                 "max_uncached_input_tokens",
                 "max_cache_read_input_tokens",
+                "on_limit",
+                "wrap_up_turn",
             ],
             "run_tool_calls" => &["memory_type_id"],
             _ => &[],

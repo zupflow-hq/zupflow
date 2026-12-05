@@ -1412,7 +1412,7 @@ async fn start_session_run(
     // transaction: like its session's model and tools, they are the run's
     // from here on.
     let limits = sqlx::query(
-        "SELECT max_turns, max_output_tokens, max_uncached_input_tokens, max_cache_read_input_tokens \
+        "SELECT max_turns, max_output_tokens, max_uncached_input_tokens, max_cache_read_input_tokens, on_limit \
          FROM agents WHERE organization_id = ? AND workspace_id = ? AND id = ?",
     )
     .bind(organization_id.uuid())

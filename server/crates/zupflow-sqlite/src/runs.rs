@@ -58,7 +58,7 @@ use zupflow_core::runs::transition::{
     YieldReason,
 };
 use zupflow_core::runs::{
-    AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, Failure, LimitField,
+    AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, EndedBy, Failure, LimitField,
     MemoryMode, OrganizationRun, OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter,
     RunLimits, RunStatus, RunTrigger, RunUsage, TakenIn, TakenMessage, UsageDay,
 };
@@ -219,6 +219,7 @@ struct RunRow {
     recall_digest: Option<Sha256Digest>,
     usage: RunUsage,
     limits: RunLimits,
+    wrap_up_turn: Option<u32>,
     silent_reason: Option<String>,
 }
 
@@ -233,7 +234,7 @@ async fn run_row(
          execution_version, job_id, agent_id, model, model_id, model_connection_id, instructions, input, memory, \
          memory_type_id, recall, recall_digest, input_tokens, output_tokens, cache_read_input_tokens, \
          cache_write_input_tokens, tool_calls, silent_reason, max_turns, max_output_tokens, \
-         max_uncached_input_tokens, max_cache_read_input_tokens, ",
+         max_uncached_input_tokens, max_cache_read_input_tokens, on_limit, wrap_up_turn, ",
         attempt_counts!(),
         " FROM runs r WHERE organization_id = ? AND workspace_id = ? AND id = ?",
     ))
@@ -268,8 +269,17 @@ async fn run_row(
         recall_digest: digest(&row, "recall_digest")?,
         usage: run_usage(&row)?,
         limits: crate::agents::limits_from(&row).map_err(corrupt)?,
+        wrap_up_turn: wrap_up_turn(&row)?,
         silent_reason: row.try_get("silent_reason").map_err(unreadable)?,
     }))
+}
+
+/// The turn a run asked for its last answer with, if it has.
+fn wrap_up_turn(row: &SqliteRow) -> Result<Option<u32>, StoreError> {
+    row.try_get::<Option<i64>, _>("wrap_up_turn")
+        .map_err(unreadable)?
+        .map(|turn| u32::try_from(turn).map_err(|_| corrupt("a wrap-up turn")))
+        .transpose()
 }
 
 /// A run as committed, with what the snapshot leaves out.
@@ -539,6 +549,7 @@ async fn load(
 
     Ok(Loaded {
         snapshot: Snapshot {
+            wrap_up_turn: row.wrap_up_turn,
             organization_id,
             workspace_id,
             run_id,
@@ -1465,7 +1476,17 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             memory,
             key_version,
             steer,
+            wrap_up,
         }) => {
+            // A run asks for its last answer with one turn, however often
+            // that turn is asked, and for no turn after it.
+            let fits_wrap_up = match snapshot.wrap_up_turn {
+                None => true,
+                Some(kept) => *wrap_up && kept == *turn,
+            };
+            if !fits_wrap_up {
+                return Err(refused("a model attempt after the run's last"));
+            }
             if key_version.is_some() != snapshot.model_id.is_some() {
                 return Err(refused("a model attempt without the key version of the run's model"));
             }
@@ -1593,6 +1614,20 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             .execute(&mut *writer.connection)
             .await
             .map_err(failed("prepare_model"))?;
+            // The turn the run asks for its last answer with, kept once.
+            if *wrap_up {
+                sqlx::query(
+                    "UPDATE runs SET wrap_up_turn = coalesce(wrap_up_turn, ?) \
+                     WHERE organization_id = ? AND workspace_id = ? AND id = ?",
+                )
+                .bind(i64::from(*turn))
+                .bind(org)
+                .bind(ws)
+                .bind(run)
+                .execute(&mut *writer.connection)
+                .await
+                .map_err(failed("prepare_model"))?;
+            }
             // The key version the run first used, kept as it started.
             if let Some(key_version) = key_version {
                 sqlx::query(
@@ -2479,7 +2514,7 @@ macro_rules! run_columns {
             ", r.error_code, r.error_message, \
              r.created_at, r.started_at, r.finished_at, r.channel_connection_id, r.channel_conversation_id, \
              r.channel_thread_key, r.channel_reason, r.silent_reason, r.max_turns, r.max_output_tokens, \
-             r.max_uncached_input_tokens, r.max_cache_read_input_tokens, \
+             r.max_uncached_input_tokens, r.max_cache_read_input_tokens, r.on_limit, r.wrap_up_turn, \
              (SELECT g.id FROM channel_messages g WHERE g.organization_id = r.organization_id \
               AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id, \
              (SELECT json_group_array(json_array(lower(hex(taken.message_id)), taken.outcome)) FROM \
@@ -2570,6 +2605,8 @@ fn run_from(row: &SqliteRow) -> Result<Run, StoreError> {
         output: row.try_get("output").map_err(unreadable)?,
         usage: run_usage(row)?,
         limits: crate::agents::limits_from(row).map_err(corrupt)?,
+        // Completed with the answer it asked for at a limit.
+        ended_by: (status == "completed" && wrap_up_turn(row)?.is_some()).then_some(EndedBy::Limit),
         error: match (error_code, error_message) {
             (Some(code), Some(message)) => Some(Failure { code, message }),
             _ => None,
@@ -2719,9 +2756,9 @@ async fn admit(
          created_at, execution_version, revision, continuation, channel_session_id, channel_connection_id, \
          channel_conversation_id, channel_thread_key, channel_reason, origin_message_id, session_sequence, \
          history_start_run_id, offer, max_turns, max_output_tokens, max_uncached_input_tokens, \
-         max_cache_read_input_tokens) \
+         max_cache_read_input_tokens, on_limit) \
          VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-         ?, ?, ?, ?)",
+         ?, ?, ?, ?, ?)",
     )
     .bind(run_id.uuid())
     .bind(organization_id.uuid())
@@ -2760,6 +2797,7 @@ async fn admit(
         &admit.limits,
         LimitField::MaxCacheReadInputTokens,
     ))
+    .bind(admit.limits.on_limit.map(zupflow_core::runs::OnLimit::as_str))
     .execute(&mut *writer.connection)
     .await
     .map_err(failed("admit"))?;

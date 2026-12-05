@@ -71,6 +71,7 @@ async fn caches(provider: &HttpModelProvider, kind: ProviderKind, key: &Provider
     let mut usages = Vec::new();
     for _ in 0..2 {
         let turn = Turn {
+            tool_choice: zupflow_core::models::ToolChoice::Auto,
             model,
             instructions: &instructions,
             messages: &messages,

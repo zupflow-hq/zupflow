@@ -435,6 +435,8 @@ export interface RunRow {
   usage: RunUsage;
   /** What the run may take, fixed when it was created. */
   limits: RunLimits;
+  /** `limit` once it completed with the last answer it gave at a limit. */
+  ended_by: "limit" | null;
   error: RunError | null;
   created_at: string;
   started_at: string | null;

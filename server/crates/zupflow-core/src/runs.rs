@@ -274,6 +274,36 @@ pub struct RunLimits {
     pub max_uncached_input_tokens: Option<u64>,
     /// The most tokens the model reads from its provider's prompt cache.
     pub max_cache_read_input_tokens: Option<u64>,
+    /// What the run does when it reaches one of them; `None` fails it.
+    pub on_limit: Option<OnLimit>,
+}
+
+/// What a run does at a limit: the contract's `RunLimits.on_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnLimit {
+    /// It fails, with the limit's code and no answer.
+    Fail,
+    /// It asks its model once more, for a last answer without tools, and
+    /// ends with that. That request is past the limit, and counted.
+    WrapUp,
+}
+
+impl OnLimit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "fail",
+            Self::WrapUp => "wrap_up",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fail" => Some(Self::Fail),
+            "wrap_up" => Some(Self::WrapUp),
+            _ => None,
+        }
+    }
 }
 
 /// One count of a [`RunLimits`], as a field error names it.
@@ -350,6 +380,7 @@ impl RunLimits {
                 limits.set(field, defaults.get(field));
             }
         }
+        limits.on_limit = limits.on_limit.or(defaults.on_limit);
         limits
     }
 
@@ -369,6 +400,8 @@ impl RunLimits {
             }
             limits.set(field, Some(value));
         }
+        // What to do at a limit is neither tighter nor looser: the run's own word stands.
+        limits.on_limit = asked.on_limit.or(limits.on_limit);
         Ok(limits)
     }
 }
@@ -464,10 +497,23 @@ pub struct Run {
     /// The limits it was admitted with: a count it doesn't set follows the
     /// deployment's default.
     pub limits: RunLimits,
+    /// What ended a completed run before its agent was done; `None` for a
+    /// run that ended of its own, or didn't complete.
+    pub ended_by: Option<EndedBy>,
     pub error: Option<Failure>,
     pub created_at: Timestamp,
     pub started_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
+}
+
+/// What ended a completed run before its agent was done: the contract's
+/// `Run.ended_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// It reached one of its limits, and its output is the last answer it
+    /// was asked for then ([`OnLimit::WrapUp`]).
+    Limit,
 }
 
 /// A run listed across an organization's workspaces, with its workspace.

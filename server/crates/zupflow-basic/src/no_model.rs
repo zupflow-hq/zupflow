@@ -30,6 +30,7 @@ mod tests {
     async fn answers_no_turn() {
         let messages = [zupflow_core::models::Message::User { text: "hi".to_owned() }];
         let turn = Turn {
+            tool_choice: zupflow_core::models::ToolChoice::Auto,
             model: "model-a",
             instructions: "",
             messages: &messages,

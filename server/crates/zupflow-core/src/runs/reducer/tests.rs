@@ -160,6 +160,7 @@ fn fresh() -> Snapshot {
         model_attempts: Vec::new(),
         session: None,
         silent_reason: None,
+        wrap_up_turn: None,
     }
 }
 
@@ -178,7 +179,7 @@ fn running(continuation: Continuation) -> Snapshot {
 /// Turn 0 prepared as attempt 1, awaiting its answer.
 fn awaiting_model() -> Snapshot {
     let mut snapshot = running(Continuation::AwaitModel { turn: 0, attempt: 1 });
-    let digest = model_request(&snapshot, 0, 1, None, (&offer(), None), None)
+    let digest = model_request(&snapshot, 0, 1, None, (&offer(), None), None, false)
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
@@ -228,7 +229,7 @@ fn record(n: u128, position: u32, name: &str, state: CallState) -> CallRecord {
 fn with_calls(continuation: Continuation, calls: Vec<CallRecord>) -> Snapshot {
     let mut snapshot = running(continuation);
     snapshot.turns.push(CommittedTurn { turn: 0, text: None });
-    let digest = model_request(&fresh(), 0, 1, None, (&offer(), None), None)
+    let digest = model_request(&fresh(), 0, 1, None, (&offer(), None), None, false)
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
@@ -613,6 +614,7 @@ fn need_model_prepares_an_attempt_with_the_offer_frozen() {
     assert_eq!(
         operation(&plan),
         &Operation::PrepareModel(PrepareModel {
+            wrap_up: false,
             turn: 0,
             attempt: 1,
             abandons: None,
@@ -844,6 +846,7 @@ fn a_run_stops_at_each_of_its_limits_before_the_next_request() {
     };
     // Under every limit, the run asks for its next turn.
     let roomy = RunLimits {
+        on_limit: None,
         max_turns: Some(2),
         max_output_tokens: Some(21),
         max_uncached_input_tokens: Some(41),
@@ -923,6 +926,7 @@ fn a_run_stops_at_each_of_its_limits_before_the_next_request() {
     // The first request is always made: nothing was taken before it.
     let mut fresh_run = running(Continuation::NeedModel { turn: 0 });
     fresh_run.limits = RunLimits {
+        on_limit: None,
         max_turns: Some(1),
         max_output_tokens: Some(1),
         max_uncached_input_tokens: Some(1),
@@ -932,6 +936,126 @@ fn a_run_stops_at_each_of_its_limits_before_the_next_request() {
         operation(&planned(&fresh_run, &claimed())),
         Operation::PrepareModel(_)
     ));
+}
+
+#[test]
+fn a_run_told_to_wrap_up_asks_once_more_at_a_limit_and_ends_with_that_answer() {
+    let taken = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 60,
+        cache_write_input_tokens: 10,
+    };
+    let wraps_up = |limits: RunLimits| {
+        let mut snapshot = after_one_turn(taken);
+        snapshot.limits = RunLimits {
+            on_limit: Some(OnLimit::WrapUp),
+            ..limits
+        };
+        snapshot
+    };
+    let turns = RunLimits {
+        max_turns: Some(1),
+        ..RunLimits::default()
+    };
+    let tokens = RunLimits {
+        max_output_tokens: Some(20),
+        ..RunLimits::default()
+    };
+    // Told to fail, in so many words, it fails as a run told nothing does.
+    let mut fails = wraps_up(turns);
+    fails.limits.on_limit = Some(OnLimit::Fail);
+    assert_eq!(failure_code(&planned(&fails, &claimed())), TOO_MANY_TURNS);
+
+    for (limits, code) in [(turns, TOO_MANY_TURNS), (tokens, TOKEN_LIMIT)] {
+        // At the limit it asks once more: the same tools, which it may not
+        // call, and the note as the request's last word.
+        let reached = wraps_up(limits);
+        let plan = planned(&reached, &claimed());
+        let Operation::PrepareModel(prepared) = operation(&plan) else {
+            panic!("asks for its last answer: {plan:?}");
+        };
+        assert!(prepared.wrap_up);
+        assert_eq!((prepared.turn, prepared.attempt), (1, 1));
+        let Io::CallModel(request) = plan.io() else {
+            panic!("calls the model");
+        };
+        assert!(request.wrap_up);
+        assert_eq!(request.as_turn().tool_choice, ToolChoice::None);
+        assert_eq!(request.tools, offer().specs(), "the tools are sent as they were");
+        assert_eq!(
+            request.messages.last(),
+            Some(&Message::User {
+                text: WRAP_UP_NOTE.to_owned()
+            })
+        );
+        assert_eq!(prepared.request_digest, request.digest());
+        // The digest says so: the same conversation, asked without the
+        // note, is another request.
+        let plain = model_request(&reached, 1, 1, None, (&offer(), None), None, false).expect("a request");
+        assert_ne!(plain.digest(), request.digest());
+
+        // Prepared, the run awaits that answer.
+        let mut awaiting = reached.clone();
+        awaiting.control.continuation = Continuation::AwaitModel { turn: 1, attempt: 1 };
+        awaiting.wrap_up_turn = Some(1);
+        awaiting.model_attempts.push(ModelAttempt {
+            usage: None,
+            turn: 1,
+            attempt: 1,
+            state: ModelAttemptState::Prepared,
+            request_digest: prepared.request_digest,
+            offer: offer(),
+            timed_out: false,
+        });
+        // Its text ends the run, completed.
+        let last = Facts {
+            model: Some(answered(
+                1,
+                1,
+                Reply::Text("Listed the tasks; two are left.".to_owned()),
+            )),
+            ..claimed()
+        };
+        let committed = planned(&awaiting, &last);
+        let Operation::CommitTurn(commit) = operation(&committed) else {
+            panic!("commits the answer");
+        };
+        assert_eq!(
+            commit.ending,
+            Some(RunEnding::Completed {
+                output: "Listed the tasks; two are left.".to_owned()
+            })
+        );
+        // Asked again after a worker stopped, it is the same request.
+        let retried = planned(&awaiting, &claimed());
+        let Operation::PrepareModel(again) = operation(&retried) else {
+            panic!("asks again");
+        };
+        assert!(again.wrap_up);
+        assert_eq!((again.attempt, again.abandons), (2, Some(1)));
+        assert_eq!(again.request_digest, prepared.request_digest);
+        // An answer that calls a tool all the same is no answer: its tokens
+        // are kept, and then the limit fails the run.
+        let calls = Facts {
+            model: Some(answered(1, 1, asks(&[("call_9", WORK_LIST)]))),
+            ..claimed()
+        };
+        assert!(matches!(
+            operation(&planned(&awaiting, &calls)),
+            Operation::RecordAnswer(_)
+        ));
+        let mut counted = awaiting.clone();
+        counted.model_attempts.last_mut().expect("the attempt").usage = Some(taken);
+        assert_eq!(failure_code(&planned(&counted, &calls)), code);
+        // It asks for its last answer once: a run that has, and is to ask
+        // again, fails at the limit.
+        let mut asked = reached.clone();
+        asked.wrap_up_turn = Some(1);
+        asked.control.continuation = Continuation::NeedModel { turn: 2 };
+        asked.turns.push(CommittedTurn { turn: 1, text: None });
+        assert_eq!(failure_code(&planned(&asked, &claimed())), code);
+    }
 }
 
 #[test]
@@ -988,6 +1112,7 @@ fn a_run_follows_the_limits_it_was_admitted_with_and_the_workers_for_the_rest() 
     assert_eq!(
         cache.of(&own),
         RunLimits {
+            on_limit: None,
             max_turns: Some(3),
             max_output_tokens: None,
             max_uncached_input_tokens: None,
@@ -1013,6 +1138,7 @@ fn a_runs_limits_are_only_ever_tightened() {
     assert_eq!(
         most,
         RunLimits {
+            on_limit: None,
             max_turns: Some(10),
             max_output_tokens: Some(1_000),
             max_uncached_input_tokens: None,
@@ -1020,6 +1146,7 @@ fn a_runs_limits_are_only_ever_tightened() {
         }
     );
     let asked = RunLimits {
+        on_limit: None,
         max_turns: Some(10),
         max_output_tokens: Some(200),
         max_uncached_input_tokens: Some(9_000_000),
@@ -1031,6 +1158,7 @@ fn a_runs_limits_are_only_ever_tightened() {
     assert_eq!(
         agent.tightened_by(asked, most),
         Ok(RunLimits {
+            on_limit: None,
             max_turns: Some(10),
             max_output_tokens: Some(200),
             max_uncached_input_tokens: Some(9_000_000),
@@ -1309,7 +1437,7 @@ fn only_the_frozen_offer_names_tools() {
     let mut snapshot = awaiting_model();
     let frozen = build_offer([candidate(work(), "k7m2qd", "Work", "list_tasks")]).offer;
     snapshot.model_attempts[0].offer = frozen.clone();
-    snapshot.model_attempts[0].request_digest = model_request(&snapshot, 0, 1, None, (&frozen, None), None)
+    snapshot.model_attempts[0].request_digest = model_request(&snapshot, 0, 1, None, (&frozen, None), None, false)
         .expect("a request")
         .digest();
     let facts = Facts {
@@ -2869,6 +2997,7 @@ fn every_operation_says_where_it_leaves_the_run() {
         ),
         (
             Operation::PrepareModel(PrepareModel {
+                wrap_up: false,
                 turn: 1,
                 attempt: 2,
                 abandons: None,
@@ -3916,7 +4045,7 @@ fn long_floats_in_a_frozen_offer_survive_storage() {
     long.input_schema = schema;
     let frozen = build_offer([long]).offer;
     let mut snapshot = running(Continuation::AwaitModel { turn: 0, attempt: 1 });
-    let digest = model_request(&snapshot, 0, 1, None, (&frozen, None), None)
+    let digest = model_request(&snapshot, 0, 1, None, (&frozen, None), None, false)
         .expect("a request")
         .digest();
     // The store keeps the offer as JSON and reads it back.
@@ -4121,7 +4250,7 @@ fn channel_awaiting_model() -> Snapshot {
         session.offer = channel_offer();
     }
     snapshot.control.continuation = Continuation::AwaitModel { turn: 0, attempt: 1 };
-    let digest = model_request(&snapshot, 0, 1, None, (&channel_offer(), None), None)
+    let digest = model_request(&snapshot, 0, 1, None, (&channel_offer(), None), None, false)
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
@@ -4616,7 +4745,7 @@ fn freezes_the_memory_with_the_offer_and_sends_its_recall_first() {
 fn every_later_attempt_sends_the_memory_its_first_froze() {
     let mut snapshot = running(Continuation::AwaitModel { turn: 0, attempt: 1 });
     let frozen = recalled(Some(RECALL));
-    let digest = model_request(&snapshot, 0, 1, None, (&remembering(), Some(&frozen)), None)
+    let digest = model_request(&snapshot, 0, 1, None, (&remembering(), Some(&frozen)), None, false)
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {

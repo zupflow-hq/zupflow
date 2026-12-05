@@ -343,9 +343,16 @@ function modelTurn(db: Db, run: RunRow, at: string, fresh: number): boolean {
   // Checked before each request, against what the run's answers took so far.
   const reached = limitReached(run);
   if (reached) {
-    finish(db, run, at, reached);
+    if (run.limits.on_limit === "wrap_up") wrapUp(db, run, at);
+    else finish(db, run, at, reached);
     return false;
   }
+  ask(db, run, at, fresh);
+  return true;
+}
+
+/** Sends the run's next request to its model, reading `fresh` new tokens. */
+function ask(db: Db, run: RunRow, at: string, fresh: number): void {
   const cached = run.prompt_tokens;
   run.attempts.push({
     turn: run.attempts.length,
@@ -360,7 +367,27 @@ function modelTurn(db: Db, run: RunRow, at: string, fresh: number): boolean {
   });
   run.usage.model_attempts += 1;
   run.prompt_tokens = cached + fresh;
-  return true;
+}
+
+/** What a run that wrapped up at a limit answers with. */
+export const WRAPPED_UP =
+  "I reached this run's limit before I finished. What I did so far is in the steps above; the rest is still to do.";
+
+/**
+ * A run at a limit that is told to wrap up: one more request, past the limit
+ * and counted, whose answer calls no tool and ends the run, completed.
+ */
+function wrapUp(db: Db, run: RunRow, at: string): void {
+  // The note it is told with, and nothing else new.
+  ask(db, run, at, 40);
+  answerTurn(db, run, at, 30);
+  pushEvent(db, run, at, "message.assistant", { text: WRAPPED_UP });
+  run.output = WRAPPED_UP;
+  run.status = "completed";
+  run.ended_by = "limit";
+  run.finished_at = at;
+  run.plan = [];
+  pushEvent(db, run, at, "run.completed", { usage: { ...run.usage } });
 }
 
 /** The request the run waits on an answer to, if one is out. */
@@ -375,7 +402,7 @@ function openAttempt(run: RunRow) {
  * says what this answer alone took. A step the model takes with no request
  * out (it was told a call was skipped) is a turn of its own, asked now.
  * `false` when that request couldn't be made: the run reached a limit, and
- * failed there.
+ * ended there.
  */
 function answerTurn(db: Db, run: RunRow, at: string, output: number): boolean {
   if (!openAttempt(run) && !modelTurn(db, run, at, 150)) return false;

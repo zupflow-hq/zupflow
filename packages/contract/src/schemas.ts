@@ -888,6 +888,10 @@ export const MAX_TOKENS_LIMIT = 1_000_000_000_000;
 const turnsLimit = z.number().int().min(1).max(MAX_TURNS_LIMIT).nullable();
 const tokensLimit = z.number().int().min(1).max(MAX_TOKENS_LIMIT).nullable();
 
+/** What a run does when it reaches one of its limits. */
+export const OnLimit = z.enum(["fail", "wrap_up"]);
+export type OnLimit = z.infer<typeof OnLimit>;
+
 /**
  * What a run may take before it stops: turns, and tokens in three counts.
  * A run is checked before each request to its model, against what its
@@ -904,6 +908,17 @@ const tokensLimit = z.number().int().min(1).max(MAX_TOKENS_LIMIT).nullable();
  *
  * `null` leaves a count to the deployment's own default: its turn limit, and
  * for tokens whatever it sets, which may be no limit.
+ *
+ * `on_limit` says what a run does at a limit. `fail`, which `null` means
+ * too, fails it with no output. `wrap_up` asks its model once more, for a
+ * last answer: the request carries the same tools, which the model may not
+ * call, and a short fixed note that the run reached its limit and should
+ * say what it did and what is left. The run then completes with that answer
+ * as its output, and `ended_by` is `limit`. That last request is past the
+ * limit and counted like any other, so a run that wraps up can take one
+ * request more than its limits: set them with that in mind. A run whose
+ * last answer doesn't end it (a provider that calls a tool all the same, a
+ * channel run that answers with nothing) fails at the limit as before.
  */
 const limitFields = {
   max_turns: turnsLimit.describe(
@@ -915,6 +930,9 @@ const limitFields = {
   ),
   max_cache_read_input_tokens: tokensLimit.describe(
     "The most tokens the model reads from its provider's prompt cache over the whole run.",
+  ),
+  on_limit: OnLimit.nullable().describe(
+    "What a run does at a limit: `fail`, or `wrap_up` to end with one last answer. `null` is `fail`.",
   ),
 };
 export const RunLimits = named("RunLimits", z.object(limitFields));
@@ -929,6 +947,7 @@ export const RunLimitsInput = z.object({
   max_output_tokens: limitFields.max_output_tokens.optional(),
   max_uncached_input_tokens: limitFields.max_uncached_input_tokens.optional(),
   max_cache_read_input_tokens: limitFields.max_cache_read_input_tokens.optional(),
+  on_limit: limitFields.on_limit.optional(),
 });
 export type RunLimitsInput = z.infer<typeof RunLimitsInput>;
 
@@ -2474,6 +2493,13 @@ const runFields = {
    * is always a number; a token count is `null` where nothing limits it.
    */
   limits: RunLimits,
+  /**
+   * What ended a completed run before its agent was done: `limit` for a run
+   * that reached one of its limits and was told to wrap up (`limits.on_limit`),
+   * whose `output` is the last answer it gave then. `null` for a run that
+   * ended of its own, and for one that didn't complete.
+   */
+  ended_by: z.enum(["limit"]).nullable(),
   error: RunError.nullable(),
   created_at: instant,
   started_at: instant.nullable(),
@@ -2492,7 +2518,7 @@ export const CreateRunInput = z.object({
     "`agent` (the default): the agent's memory as it's set. `off`: the run recalls nothing, and every call to a memory tool is refused. Any other value is `400 validation_failed` (`fields.memory`).",
   ),
   limits: RunLimitsInput.optional().describe(
-    "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's.",
+    "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's. `on_limit` is the run's own to choose, either way.",
   ),
 });
 export type CreateRunInput = z.infer<typeof CreateRunInput>;

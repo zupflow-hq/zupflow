@@ -13,6 +13,9 @@
 //! - Given its last round's results, it answers in text, one line per
 //!   call: `<tool>: <result>`, or `<tool> failed: <reason>`.
 //!
+//! - A turn that may call no tool ([`ToolChoice::None`]) is answered in
+//!   text: what it would have said with its calls, and no call.
+//!
 //! It serves the model IDs it's made with and no others, and refuses a key
 //! the scripted providers refuse (one containing `invalid`), whatever the
 //! provider kind. Tokens are counted as words, so usage is deterministic too.
@@ -20,8 +23,8 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use zupflow_core::models::{
-    Completion, Message, ModelProvider, ModelToolCall, ProviderAccess, ProviderError, Reply, TokenUsage, Turn,
-    validate_turn,
+    Completion, Message, ModelProvider, ModelToolCall, ProviderAccess, ProviderError, Reply, TokenUsage, ToolChoice,
+    Turn, validate_turn,
 };
 
 use crate::scripted_providers::ScriptedProviders;
@@ -224,6 +227,11 @@ impl ModelProvider for ScriptedModel {
             Some(Message::User { text }) => answer_user(turn, text),
             _ => answer_results(turn),
         };
+        // Told it may call no tool, it says what it would have and calls none.
+        let reply = match (turn.tool_choice, reply) {
+            (ToolChoice::None, Reply::ToolCalls { text, .. }) => Reply::Text(text.unwrap_or_default()),
+            (_, reply) => reply,
+        };
         let usage = usage(turn, &reply);
         Ok(Completion { reply, usage })
     }
@@ -262,6 +270,7 @@ mod tests {
                     key: &key(),
                 },
                 &Turn {
+                    tool_choice: zupflow_core::models::ToolChoice::Auto,
                     model: "scripted-a",
                     instructions: "Be brief.",
                     messages,
