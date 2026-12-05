@@ -3994,11 +3994,15 @@ describe("model providers", () => {
           db().grants.some((g) => g.workspace_id === sandbox.id && g.agent_id === a.id),
       ),
     );
-    const drive = async (limits: {
-      max_turns?: number;
-      max_output_tokens?: number;
-      max_cache_read_input_tokens?: number;
-    }) => {
+    type Sent = { max_turns?: number; max_output_tokens?: number; max_cache_read_input_tokens?: number };
+    // The mock's model doesn't answer one run in twenty, whichever a run's id makes it: such a run is started again.
+    const drive = async (limits: Sent) => {
+      for (let tries = 0; ; tries++) {
+        const run = await once(limits);
+        if (run.error?.code !== "model_unavailable" || tries === 20) return run;
+      }
+    };
+    const once = async (limits: Sent) => {
       await owner.agents.update(sandbox.id, granted.id, { limits });
       const started = await owner.runs.create(sandbox.id, granted.id, { input: "Find this week's open items" });
       const run = must(
