@@ -39,7 +39,8 @@ use zupflow_core::runs::state::{CallRecord, CommittedTurn, ModelAttempt, Snapsho
 use zupflow_core::runs::store::{Applied, Durability, RunStore, StoreError};
 use zupflow_core::runs::transition::{Conflict, Operation, TransitionRequest};
 use zupflow_core::runs::{
-    AgentActivity, CallState, OrganizationRun, OrganizationRunFilter, Page, Run, RunEvent, RunFilter, UsageDay,
+    AgentActivity, AttemptRecord, CallState, OrganizationRun, OrganizationRunFilter, Page, Run, RunEvent, RunFilter,
+    UsageDay,
 };
 use zupflow_core::time::{Clock, Timestamp};
 use zupflow_server::{AppState, RequestGuard, run_engine};
@@ -88,6 +89,7 @@ pub enum Write {
     Claim,
     PrepareModel,
     CommitTurn,
+    RecordAnswer,
     Park,
     ResolveApproval,
     RefuseWaiting,
@@ -107,6 +109,7 @@ impl Write {
             Operation::Claim(_) => Self::Claim,
             Operation::PrepareModel(_) => Self::PrepareModel,
             Operation::CommitTurn(_) => Self::CommitTurn,
+            Operation::RecordAnswer(_) => Self::RecordAnswer,
             Operation::Park(_) => Self::Park,
             Operation::ResolveApproval(_) => Self::ResolveApproval,
             Operation::RefuseWaiting(_) => Self::RefuseWaiting,
@@ -405,6 +408,19 @@ impl RunStore for FaultyRuns {
     ) -> Result<Vec<RunEvent>, StoreError> {
         self.inner
             .list_events(organization_id, workspace_id, run_id, after)
+            .await
+    }
+
+    async fn list_attempts(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        run_id: RunId,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Page<AttemptRecord>, StoreError> {
+        self.inner
+            .list_attempts(organization_id, workspace_id, run_id, cursor, limit)
             .await
     }
 

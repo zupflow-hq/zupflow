@@ -26,7 +26,7 @@
 //!
 //! The reads are the ones the API and the driver need: a run's snapshot
 //! (what [`super::reducer::advance`] reads), the run as the API shows it,
-//! lists, the timeline, activity and usage, and the runs a call waits on
+//! lists, the timeline, the requests it sent its model, activity and usage, and the runs a call waits on
 //! approval to an installation in, or in a memory type, in any workspace of
 //! the type's organization. The one statement without a scope is
 //! [`RunStore::abandoned_runs`], for the sweep.
@@ -44,8 +44,8 @@ use crate::jobs::JobOptions;
 use crate::runs::state::{Continuation, Snapshot};
 use crate::runs::transition::{Conflict, TransitionId, TransitionRequest};
 use crate::runs::{
-    AgentActivity, OrganizationRun, OrganizationRunFilter, Page, QueuedJob, Run, RunEvent, RunFilter, RunStatus,
-    UsageDay,
+    AgentActivity, AttemptRecord, OrganizationRun, OrganizationRunFilter, Page, QueuedJob, Run, RunEvent, RunFilter,
+    RunStatus, UsageDay,
 };
 use crate::scope::Name;
 use crate::time::Timestamp;
@@ -278,6 +278,19 @@ pub trait RunStore: Send + Sync {
         run_id: RunId,
         after: u64,
     ) -> Result<Vec<RunEvent>, StoreError>;
+
+    /// The requests the run sent its model, by turn and attempt, oldest
+    /// first, each with what the provider counted for its answer; `limit`
+    /// clamped to 1 to [`crate::runs::MAX_PAGE`]. `NotFound` when the run
+    /// isn't here; a run this engine doesn't advance has none.
+    async fn list_attempts(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        run_id: RunId,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Page<AttemptRecord>, StoreError>;
 
     /// How many runs each of the workspace's agents started since `since`,
     /// and when its last one started; agents with none are left out.

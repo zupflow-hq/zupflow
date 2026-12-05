@@ -99,6 +99,7 @@ import {
   toInvitation,
   toMember,
   toModel,
+  toModelAttempts,
   toModelConnection,
   toOrganization,
   toRun,
@@ -2664,8 +2665,11 @@ export function createHandlers(apiBase: string) {
             cache_read_input_tokens: 0,
             cache_write_input_tokens: 0,
             tool_calls: 0,
+            model_attempts: 0,
+            attempts_without_usage: 0,
           },
           prompt_tokens: 0,
+          attempts: [],
           error: null,
           created_at: new Date().toISOString(),
           started_at: null,
@@ -2700,6 +2704,30 @@ export function createHandlers(apiBase: string) {
             .filter((e) => inWorkspace(e, access.workspace) && e.run_id === run.id && e.sequence > after)
             .map(toRunEvent),
         );
+      }),
+    ),
+
+    http.get(
+      u("/v1/workspaces/:ws/runs/:run/attempts"),
+      route(({ request, params }) => {
+        const access = workspaceAccess(request, param(params, "ws"));
+        const run = findRun(access, idParam(params, "run"));
+        const url = new URL(request.url);
+        // A cursor names its run: one from another run's list is refused.
+        const scope = JSON.stringify([access.org.id, access.workspace.id, run.id]);
+        const after = webhookCursor(url.searchParams.get("cursor"), scope, z.number().int().nonnegative());
+        const limit = clampedInt(url, "limit", 25, 100);
+        const attempts = toModelAttempts(run);
+        const start = after === null ? 0 : after + 1;
+        const page = attempts.slice(start, start + limit);
+        return ok(page, {
+          meta: {
+            pagination: {
+              total: attempts.length,
+              next_cursor: start + limit < attempts.length ? nextWebhookCursor(scope, start + page.length - 1) : null,
+            },
+          },
+        });
       }),
     ),
 

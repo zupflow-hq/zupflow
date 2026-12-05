@@ -749,6 +749,17 @@ export const routes: readonly Route[] = [
     response: ok(s.RunEvent, { list: true }),
   },
   {
+    operationId: "listRunAttempts",
+    method: "get",
+    path: "/v1/workspaces/{ws}/runs/{run}/attempts",
+    summary:
+      "The requests a run sent its model, oldest first by turn and attempt, each with what the provider counted for its answer. Their usage sums to the run's. A malformed cursor, or one from another run, is `400 validation_failed`",
+    callers: both,
+    params: { ...ws, run: idSchema("run") },
+    query: s.PageQuery,
+    response: ok(s.ModelAttempt, { list: true, paginated: true }),
+  },
+  {
     operationId: "cancelRun",
     method: "post",
     path: "/v1/workspaces/{ws}/runs/{run}/cancel",

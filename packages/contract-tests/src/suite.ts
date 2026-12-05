@@ -71,6 +71,25 @@ async function failure(promise: Promise<unknown>) {
   throw new Error("Expected the request to fail");
 }
 
+/** The counts of a model's answer: a run's are its requests' answers, summed. */
+const TOKEN_FIELDS = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens"] as const;
+
+/** Every item of a paged list, a page at a time, giving up after `pages`. */
+async function pageAll<T>(
+  page: (cursor: string | null) => Promise<{ items: T[]; pagination: { next_cursor: string | null } }>,
+  pages: number,
+): Promise<T[]> {
+  const all: T[] = [];
+  let cursor: string | null = null;
+  for (let read = 0; read < pages; read++) {
+    const next = await page(cursor);
+    all.push(...next.items);
+    cursor = next.pagination.next_cursor;
+    if (cursor === null) return all;
+  }
+  throw new Error(`The list has more than ${pages} pages`);
+}
+
 /** A Slack configuration token and its refresh token: the fixture's provider accepts any without `invalid`. */
 const TOKENS = {
   configuration_token: "xoxe.xoxp-1-contract-token-0001",
@@ -514,6 +533,7 @@ export function contractSuite(target: Target) {
         await owner.organizationRuns.list(org, { environment: "production" });
         await owner.runs.get(acme.id, run.id);
         await owner.runs.events(acme.id, run.id);
+        await owner.runs.attempts(acme.id, run.id);
         const sandboxRun = must((await owner.runs.list(sandbox.id)).items[0], "run in acme-sandbox");
         const started = await owner.runs.create(sandbox.id, sandboxRun.agent_id, { input: "Hello" });
         await owner.runs.cancel(sandbox.id, started.id);
@@ -2425,6 +2445,103 @@ export function contractSuite(target: Target) {
         }
         // Refused, nothing was started.
         expect((await owner.runs.list(qa, { agent_id: agent.id })).items).toHaveLength(2);
+      });
+
+      it("counts every answer a run's model gave, request by request", async () => {
+        const sandbox = fx.workspaces.acmeSandbox.id;
+        const run = must(
+          (await owner.runs.list(sandbox, { status: "completed", limit: 100 })).items.find(
+            (candidate) => candidate.usage.model_attempts > 1,
+          ),
+          "completed run in acme-sandbox that asked its model more than once",
+        );
+        const attempts = await pageAll(
+          (cursor) => owner.runs.attempts(sandbox, run.id, { cursor: cursor ?? undefined, limit: 1 }),
+          50,
+        );
+        // Oldest first, each named by its run, turn and attempt.
+        expect(attempts.every((attempt) => attempt.run_id === run.id)).toBe(true);
+        const order = attempts.map((attempt) => [attempt.turn, attempt.attempt]);
+        expect(order).toEqual([...order].sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0) || (a[1] ?? 0) - (b[1] ?? 0)));
+        expect(new Set(order.map(String)).size).toBe(order.length);
+        // The run's usage is its requests' answers, summed; one without an answer is in no sum.
+        expect(attempts).toHaveLength(run.usage.model_attempts);
+        const answered = attempts.filter((attempt) => attempt.usage !== null);
+        for (const field of TOKEN_FIELDS) {
+          expect(
+            answered.reduce((sum, attempt) => sum + (attempt.usage?.[field] ?? 0), 0),
+            field,
+          ).toBe(run.usage[field]);
+        }
+        expect(attempts.filter((attempt) => attempt.usage === null)).toHaveLength(run.usage.attempts_without_usage);
+        for (const attempt of attempts) {
+          expect(attempt.state === "answered", `${attempt.turn}.${attempt.attempt}`).toBe(attempt.usage !== null);
+          if (attempt.committed) expect(attempt.state).toBe("answered");
+          if (attempt.timed_out) expect(attempt.state).toBe("unanswered");
+          expect(attempt.finished_at === null).toBe(attempt.state === "prepared");
+        }
+        // A turn is committed once, whatever was asked for it.
+        const committed = attempts.filter((attempt) => attempt.committed).map((attempt) => attempt.turn);
+        expect(new Set(committed).size).toBe(committed.length);
+        // The timeline says the same of each answer, and its ending event of the whole run.
+        const events = await owner.runs.events(sandbox, run.id);
+        const said = events.flatMap((event) => (event.type === "model.answered" ? [event.data] : []));
+        expect(said.map(({ turn, attempt, committed, usage }) => ({ turn, attempt, committed, usage }))).toEqual(
+          answered.map(({ turn, attempt, committed, usage }) => ({ turn, attempt, committed, usage })),
+        );
+        expect(said.every((answer) => answer.model === attempts[0]?.model)).toBe(true);
+        const ending = events.find((event) => event.type === "run.completed");
+        expect(ending?.type === "run.completed" ? ending.data.usage : null).toEqual(run.usage);
+
+        // A cursor is its own list's: malformed, or another run's, is refused.
+        const first = await owner.runs.attempts(sandbox, run.id, { limit: 1 });
+        expect(first.pagination).toMatchObject({ total: attempts.length });
+        const cursor = must(first.pagination.next_cursor, "next page of attempts");
+        const other = must(
+          (await owner.runs.list(sandbox, { limit: 100 })).items.find((candidate) => candidate.id !== run.id),
+          "another run in acme-sandbox",
+        );
+        for (const refused of [
+          await failure(owner.runs.attempts(sandbox, other.id, { cursor })),
+          await failure(owner.runs.attempts(sandbox, run.id, { cursor: "not-a-cursor" })),
+        ]) {
+          expect([refused.status, refused.code, Object.keys(refused.fields ?? {})]).toEqual([
+            400,
+            "validation_failed",
+            ["cursor"],
+          ]);
+        }
+      });
+
+      it("ends a failed or cancelled run with its usage, as the run reads", async () => {
+        const sandbox = fx.workspaces.acmeSandbox.id;
+        const agent = must(
+          (await owner.agents.list(sandbox)).find((a) => a.status === "active"),
+          "active agent in acme-sandbox",
+        );
+        const started = await owner.runs.create(sandbox, agent.id, { input: "Hello" });
+        const cancelled = await owner.runs.cancel(sandbox, started.id);
+        const events = await owner.runs.events(sandbox, started.id);
+        const ending = events.find((event) => event.type === "run.cancelled");
+        expect(ending?.type === "run.cancelled" ? ending.data.usage : null).toEqual(cancelled.usage);
+        const attempts = (await owner.runs.attempts(sandbox, started.id, { limit: 100 })).items;
+        expect(attempts).toHaveLength(cancelled.usage.model_attempts);
+        expect(attempts.filter((attempt) => attempt.usage === null)).toHaveLength(
+          cancelled.usage.attempts_without_usage,
+        );
+        // Every failed run the organization shows says what it took, in its ending event.
+        const failed = (await owner.organizationRuns.list(fx.organization, { status: "failed", limit: 100 })).items;
+        for (const run of failed.slice(0, 5)) {
+          const last = (await owner.runs.events(run.workspace_id, run.id)).find((event) => event.type === "run.failed");
+          expect(last?.type === "run.failed" ? last.data.usage : null, run.id).toEqual(run.usage);
+          const requests = (await owner.runs.attempts(run.workspace_id, run.id, { limit: 100 })).items;
+          for (const field of TOKEN_FIELDS) {
+            expect(
+              requests.reduce((sum, attempt) => sum + (attempt.usage?.[field] ?? 0), 0),
+              `${run.id} ${field}`,
+            ).toBe(run.usage[field]);
+          }
+        }
       });
 
       it("never lets the Console act on Production accounts", async () => {

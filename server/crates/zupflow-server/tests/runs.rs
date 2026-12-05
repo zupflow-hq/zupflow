@@ -493,7 +493,13 @@ async fn answers_from_the_conversation_alone() {
     assert!(done["started_at"].is_string() && done["finished_at"].is_string());
     assert_eq!(
         setup.types(id(run)).await,
-        ["run.queued", "run.started", "message.assistant", "run.completed"]
+        [
+            "run.queued",
+            "run.started",
+            "model.answered",
+            "message.assistant",
+            "run.completed"
+        ]
     );
     let events = setup.events(id(run)).await;
     // The run names the provider's model, the organization's model and the
@@ -501,11 +507,37 @@ async fn answers_from_the_conversation_alone() {
     assert_eq!(events[1]["data"]["model"], common::DEFAULT_MODEL);
     assert_eq!(events[1]["data"]["model_id"], setup.sandbox_model);
     assert!(events[1]["data"]["connection_id"].as_str().unwrap().starts_with("mcn_"));
-    assert_eq!(events[3]["data"]["usage"], done["usage"]);
+    // Its one answer, with what the provider counted for it, is the run's
+    // whole usage, which its ending event carries.
+    assert_eq!(events[2]["data"]["committed"], true);
+    assert_eq!(
+        (
+            events[2]["data"]["turn"].as_u64(),
+            events[2]["data"]["attempt"].as_u64()
+        ),
+        (Some(0), Some(1))
+    );
+    assert_eq!(events[2]["data"]["model"], common::DEFAULT_MODEL);
+    for count in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_write_input_tokens",
+    ] {
+        assert_eq!(events[2]["data"]["usage"][count], done["usage"][count], "{count}");
+    }
+    assert_eq!(
+        (
+            done["usage"]["model_attempts"].as_u64(),
+            done["usage"]["attempts_without_usage"].as_u64()
+        ),
+        (Some(1), Some(0))
+    );
+    assert_eq!(events[4]["data"]["usage"], done["usage"]);
     let sequences: Vec<u64> = events.iter().map(|event| event["sequence"].as_u64().unwrap()).collect();
-    assert_eq!(sequences, [1, 2, 3, 4]);
+    assert_eq!(sequences, [1, 2, 3, 4, 5]);
     // `after` reads the rest of the timeline; one that isn't a number matches nothing.
-    for (after, count) in [("2", 2), ("2.5", 2), ("-1", 4), ("x", 0), ("", 4)] {
+    for (after, count) in [("2", 3), ("2.5", 3), ("-1", 5), ("x", 0), ("", 5)] {
         let (status, body) = setup
             .server
             .send(
@@ -569,22 +601,24 @@ async fn calls_an_allowed_tool_through_the_installation() {
         [
             "run.queued",
             "run.started",
+            "model.answered",
             "message.assistant",
             "tool_call.started",
             "tool_call.completed",
+            "model.answered",
             "message.assistant",
             "run.completed"
         ]
     );
     let events = setup.events(&run).await;
-    let started = &events[3]["data"];
+    let started = &events[4]["data"];
     assert!(started["call_id"].as_str().unwrap().starts_with("call_"));
     assert_eq!(started["installation_id"], setup.installation.as_str());
     assert_eq!(started["installation_label"], "Main");
     assert_eq!(started["app_name"], "Tools");
     assert_eq!(started["tool"], "lookup");
     assert_eq!(started["arguments"], json!({ "q": "invoices" }));
-    let completed = &events[4]["data"];
+    let completed = &events[5]["data"];
     assert_eq!(completed["call_id"], started["call_id"]);
     assert_eq!(completed["result"]["structuredContent"]["tool"], "lookup");
     assert!(completed["duration_ms"].is_number());
@@ -877,7 +911,23 @@ async fn cancels_once_and_the_engine_leaves_it_cancelled() {
     setup.work().await;
     assert_eq!(setup.get(&run).await["status"], "cancelled");
     let events = setup.events(&run).await;
-    assert_eq!(events.last().unwrap()["data"], json!({ "cancelled_by": "alice" }));
+    // Cancelled before any worker took it: nothing was asked of the model.
+    assert_eq!(
+        events.last().unwrap()["data"],
+        json!({
+            "cancelled_by": "alice",
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_write_input_tokens": 0,
+                "tool_calls": 0,
+                "model_attempts": 0,
+                "attempts_without_usage": 0,
+            },
+        })
+    );
+    assert_eq!(events.last().unwrap()["data"]["usage"], setup.get(&run).await["usage"]);
 }
 
 #[tokio::test]
@@ -982,7 +1032,7 @@ async fn announces_each_event_on_the_workspace_and_its_environment() {
     let run = setup.run("hello").await;
     for subscription in [&mut workspace, &mut environment] {
         let mut types = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             let payload = subscription.next().await.unwrap().unwrap();
             let event: Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(event["run_id"], run.as_str());
@@ -991,7 +1041,13 @@ async fn announces_each_event_on_the_workspace_and_its_environment() {
         }
         assert_eq!(
             types,
-            ["run.queued", "run.started", "message.assistant", "run.completed"]
+            [
+                "run.queued",
+                "run.started",
+                "model.answered",
+                "message.assistant",
+                "run.completed"
+            ]
         );
     }
 }
@@ -1410,6 +1466,20 @@ impl zupflow_core::runs::RunStore for ReadsFailAfterCommit {
     ) -> Result<Vec<zupflow_core::runs::RunEvent>, zupflow_core::runs::store::StoreError> {
         self.inner
             .list_events(organization_id, workspace_id, run_id, after)
+            .await
+    }
+
+    async fn list_attempts(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        run_id: RunId,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<zupflow_core::runs::Page<zupflow_core::runs::AttemptRecord>, zupflow_core::runs::store::StoreError>
+    {
+        self.inner
+            .list_attempts(organization_id, workspace_id, run_id, cursor, limit)
             .await
     }
 
@@ -1924,15 +1994,17 @@ async fn refuses_waiting_calls_once_the_installation_goes(how: GoesAway, code_ex
             [
                 "run.queued",
                 "run.started",
+                "model.answered",
                 "message.assistant",
                 "approval.requested",
                 "tool_call.failed",
+                "model.answered",
                 "message.assistant",
                 "run.completed"
             ],
             "nobody decided it, and it was never sent"
         );
-        let failed = &events[4];
+        let failed = &events[5];
         assert_eq!(failed["data"]["call_id"], call_id.as_str());
         assert_eq!(failed["data"]["error"]["code"], code_expected);
         assert_eq!(failed["data"]["error"]["message"], message.as_str());

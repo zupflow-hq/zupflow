@@ -233,9 +233,17 @@ async fn records_a_model_answer_lost_before_its_turn_was_committed() {
         ],
         "the abandoned attempt is recorded, for operators: its tokens may have been spent"
     );
-    // Usage counts the committed answer: a lost one's tokens never reached
-    // the store (decision 0046 keeps them internal).
+    // Usage counts the committed answer. The lost one died with its worker
+    // before anything of it reached the store, and the run says one of its
+    // requests has no usage.
     assert_eq!(accounted_tokens(&progress), produced_tokens(&answers[1..]));
+    assert_eq!(
+        (
+            progress.run.usage.model_attempts,
+            progress.run.usage.attempts_without_usage
+        ),
+        (2, 1)
+    );
 }
 
 #[tokio::test]
@@ -253,10 +261,151 @@ async fn refuses_the_writes_of_a_worker_whose_lease_ran_out() {
     takeover.b_gate.unwrap().release();
     assert!(takeover.b.unwrap().finish().await);
     assert_eq!(setup.get(run).await["status"], "completed");
-    let stale = setup.kit.faults.committed_since(takeover.lease_ran_out, Worker::A);
-    assert!(
-        stale.is_empty(),
-        "A committed after its lease ran out and B claimed the run: {stale:?}"
+    // Nothing A wrote under its claim committed. What it did commit is the
+    // provider's count for the answer it held, under no claim: no turn is
+    // made of it, and it moves the run nowhere.
+    let stale: Vec<(Write, Option<u64>)> = setup
+        .kit
+        .faults
+        .committed_since(takeover.lease_ran_out, Worker::A)
+        .iter()
+        .map(|attempted| (attempted.write, attempted.epoch))
+        .collect();
+    assert_eq!(
+        stale,
+        [(Write::RecordAnswer, None)],
+        "A committed a step after its lease ran out and B claimed the run"
+    );
+    let (org, ws) = setup.scope();
+    let progress = setup.kit.progress(org, ws, run).await;
+    assert_eq!(progress.turns.len(), 1, "the turn is committed once, B's");
+    let attempts: Vec<(u32, ModelAttemptState, bool)> = progress
+        .model_attempts
+        .iter()
+        .map(|attempt| (attempt.attempt, attempt.state, attempt.usage.is_some()))
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            (1, ModelAttemptState::Abandoned, true),
+            (2, ModelAttemptState::Answered, true)
+        ],
+        "A's answer is counted on its own attempt"
+    );
+    // Every answer the provider gave is in the run's usage, once.
+    let answers = setup.kit.faults.answers();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(accounted_tokens(&progress), produced_tokens(&answers));
+    assert_eq!(
+        (
+            progress.run.usage.model_attempts,
+            progress.run.usage.attempts_without_usage
+        ),
+        (2, 0)
+    );
+}
+
+#[tokio::test]
+async fn counts_an_answer_that_arrives_after_a_cancel() {
+    let setup = setup(&[("Main", "tk_main")]).await;
+    let run = setup.start("hello").await;
+    // A's request to the model is out when the run is cancelled.
+    let gate = setup.kit.faults.arm(Worker::A, Point::AfterModel);
+    let a = setup.kit.spawn(Worker::A);
+    gate.reached().await;
+    let (status, body) = setup
+        .kit
+        .send(
+            call(
+                "alice",
+                Method::POST,
+                format!("/v1/workspaces/{}/runs/{run}/cancel", setup.ws),
+            )
+            .naming(&setup.org),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The ending event counts the request as one with no usage yet.
+    assert_eq!(
+        (
+            body["data"]["usage"]["model_attempts"].as_u64(),
+            body["data"]["usage"]["attempts_without_usage"].as_u64(),
+            body["data"]["usage"]["input_tokens"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0))
+    );
+    // The answer comes back to a cancelled run.
+    gate.release();
+    assert!(a.finish().await);
+    let (org, ws) = setup.scope();
+    let progress = setup.kit.progress(org, ws, run).await;
+    assert_eq!(setup.get(run).await["status"], "cancelled");
+    assert!(progress.turns.is_empty(), "no turn is made of it");
+    let answers = setup.kit.faults.answers();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(accounted_tokens(&progress), produced_tokens(&answers), "it is counted");
+    assert_eq!(
+        (
+            progress.run.usage.model_attempts,
+            progress.run.usage.attempts_without_usage
+        ),
+        (1, 0)
+    );
+    let attempts: Vec<(ModelAttemptState, bool)> = progress
+        .model_attempts
+        .iter()
+        .map(|attempt| (attempt.state, attempt.usage.is_some()))
+        .collect();
+    assert_eq!(attempts, [(ModelAttemptState::Abandoned, true)]);
+    // The timeline ends with the cancel, then says what the answer took.
+    let (_, events) = setup
+        .kit
+        .send(
+            call(
+                "alice",
+                Method::GET,
+                format!("/v1/workspaces/{}/runs/{run}/events", setup.ws),
+            )
+            .naming(&setup.org),
+        )
+        .await;
+    let types: Vec<&str> = events["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["run.queued", "run.started", "run.cancelled", "model.answered"]);
+    let answered = &events["data"][3]["data"];
+    assert_eq!(
+        (answered["committed"].as_bool(), answered["attempt"].as_u64()),
+        (Some(false), Some(1))
+    );
+    assert_eq!(
+        answered["usage"]["input_tokens"].as_u64().unwrap() + answered["usage"]["output_tokens"].as_u64().unwrap(),
+        produced_tokens(&answers)
+    );
+    // And the run's requests list it, answered and not committed.
+    let (_, listed) = setup
+        .kit
+        .send(
+            call(
+                "alice",
+                Method::GET,
+                format!("/v1/workspaces/{}/runs/{run}/attempts", setup.ws),
+            )
+            .naming(&setup.org),
+        )
+        .await;
+    assert_eq!(listed["meta"]["pagination"]["total"], 1, "{listed}");
+    let attempt = &listed["data"][0];
+    assert_eq!(
+        (
+            attempt["state"].as_str(),
+            attempt["committed"].as_bool(),
+            attempt["usage"]["input_tokens"].as_u64()
+        ),
+        (Some("answered"), Some(false), Some(answers[0].usage.input_tokens))
     );
 }
 

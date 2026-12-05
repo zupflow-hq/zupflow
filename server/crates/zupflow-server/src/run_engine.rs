@@ -63,6 +63,12 @@
 //! deletion queues the same job for the calls waiting in that type, in any
 //! workspace of its organization.
 //!
+//! Every answer a provider returns is counted. One that comes back to a run
+//! that moved on meanwhile (it was cancelled or finished, or another worker
+//! took it over and asked again) makes no turn, but the worker that holds
+//! it records what the provider counted for it on its attempt, fenced by
+//! the attempt alone, before it lets the run go.
+//!
 //! [`ApprovalPolicy`]: zupflow_core::policy::ApprovalPolicy
 
 use std::collections::{BTreeMap, HashMap};
@@ -85,12 +91,13 @@ use zupflow_core::runs::digest::{Sha256Digest, call_digest};
 use zupflow_core::runs::history::recall_room;
 use zupflow_core::runs::names::{Candidate, Offer, OfferedTool, ToolHost, build_offer};
 use zupflow_core::runs::reducer::{
-    Facts, Gone, Idle, InstallationCheck, Io, Limits, MODEL_FAILED, MODEL_KEY_INVALID, MODEL_UNAVAILABLE, ModelAnswer,
-    ModelRequest, ModelResult, Plan, SendCheck, SendRequest, SendResult, Unanswered, UnansweredWhy, advance,
-    calls_to_decide, fail_abandoned, frozen_offer, may_park_on, refuse_waiting,
+    Facts, Gone, Idle, InstallationCheck, Io, LateAnswer, Limits, MODEL_FAILED, MODEL_KEY_INVALID, MODEL_UNAVAILABLE,
+    ModelAnswer, ModelRequest, ModelResult, Plan, SendCheck, SendRequest, SendResult, Unanswered, UnansweredWhy,
+    advance, calls_to_decide, fail_abandoned, frozen_offer, may_park_on, refuse_waiting,
 };
 use zupflow_core::runs::state::{
     CallDecision, CallRecord, CallVerdict, ClaimantId, FrozenMemory, InvocationId, RequestId, SessionRecall, Snapshot,
+    Usage,
 };
 use zupflow_core::runs::store::{
     Applied, REFUSE_WAITING_JOB, RUN_JOB, RunStore, StoreError, installation_of_job, memory_type_of_job, run_of_job,
@@ -330,6 +337,29 @@ struct Driver<'a, P: ToolPort> {
     limits: Limits,
 }
 
+/// A model's answer, with the digest of the request this worker sent for
+/// it: what names the attempt as this worker's own.
+struct Asked {
+    request_digest: Sha256Digest,
+    answer: ModelAnswer,
+}
+
+impl Asked {
+    /// What the provider counted for the answer, when it gave one: kept
+    /// with the attempt once the run no longer waits on it.
+    fn late(&self) -> Option<LateAnswer> {
+        match &self.answer.result {
+            ModelResult::Answered(completion) => Some(LateAnswer {
+                turn: self.answer.turn,
+                attempt: self.answer.attempt,
+                request_digest: self.request_digest,
+                usage: Usage::from(completion.usage),
+            }),
+            ModelResult::Unavailable(_) | ModelResult::Failed(_) => None,
+        }
+    }
+}
+
 fn fresh_claimant() -> ClaimantId {
     ClaimantId::from_uuid(Uuid::now_v7())
 }
@@ -358,7 +388,7 @@ impl<P: ToolPort> Driver<'_, P> {
     /// Works the run until it parks, yields, finishes, or another worker
     /// holds it.
     async fn work(&mut self) -> Outcome {
-        let mut model: Option<ModelAnswer> = None;
+        let mut model: Option<Asked> = None;
         let mut sent: Option<SendResult> = None;
         let mut reach: Option<P::Reach> = None;
         let mut working: Option<channel_tools::Working> = None;
@@ -373,11 +403,13 @@ impl<P: ToolPort> Driver<'_, P> {
 
     async fn steps_until_done(
         &mut self,
-        model: &mut Option<ModelAnswer>,
+        model: &mut Option<Asked>,
         sent: &mut Option<SendResult>,
         reach: &mut Option<P::Reach>,
         working: &mut Option<channel_tools::Working>,
     ) -> Outcome {
+        // An answer this worker holds to an attempt the run moved on from.
+        let mut late: Option<LateAnswer> = None;
         // Every step commits or reloads; a run that keeps conflicting is
         // given back rather than worked forever.
         let budget = self.limits.max_steps_per_claim.saturating_mul(4).saturating_add(16);
@@ -392,17 +424,22 @@ impl<P: ToolPort> Driver<'_, P> {
                 Ok(None) | Err(StoreError::Unsupported) => return Outcome::Complete,
                 Err(_) => return Outcome::Retry("store_unavailable"),
             };
-            // An answer to an attempt the run no longer waits on is nobody's.
-            if model.as_ref().is_some_and(|answer| {
-                snapshot.control.continuation
+            // An answer to an attempt the run no longer waits on makes no
+            // turn; what the provider counted for it is still the run's.
+            if let Some(asked) = model.as_ref()
+                && snapshot.control.continuation
                     != (zupflow_core::runs::state::Continuation::AwaitModel {
-                        turn: answer.turn,
-                        attempt: answer.attempt,
+                        turn: asked.answer.turn,
+                        attempt: asked.answer.attempt,
                     })
-            }) {
+            {
+                if let Some(answer) = asked.late() {
+                    late = Some(answer);
+                }
                 *model = None;
             }
-            let facts = match self.facts(&snapshot, model.as_ref(), sent.as_ref(), reach).await {
+            let answer = model.as_ref().map(|asked| &asked.answer);
+            let facts = match self.facts(&snapshot, answer, sent.as_ref(), late, reach).await {
                 Ok(facts) => facts,
                 Err(why) => return Outcome::Retry(why),
             };
@@ -415,8 +452,11 @@ impl<P: ToolPort> Driver<'_, P> {
             };
             let (request, then) = match plan {
                 Plan::Apply { request, then } => (request, then),
+                // The sender's outcome comes first; a late answer after it.
                 Plan::Idle(Idle::Recorded) => {
-                    *sent = None;
+                    if sent.take().is_none() {
+                        late = None;
+                    }
                     continue;
                 }
                 Plan::Idle(Idle::Finished | Idle::AwaitingApproval) => return Outcome::Complete,
@@ -479,6 +519,9 @@ impl<P: ToolPort> Driver<'_, P> {
             match operation {
                 Operation::Claim(claim) => self.claim = Some(claim.epoch),
                 Operation::RecordOutcome(_) => *sent = None,
+                // A late answer's, unless the run still waits on the attempt:
+                // then the answer is the reducer's own to fail the run on.
+                Operation::RecordAnswer(_) => late = None,
                 Operation::CommitTurn(_) | Operation::Yield(_) | Operation::Finish(_) => *model = None,
                 _ => {}
             }
@@ -502,7 +545,10 @@ impl<P: ToolPort> Driver<'_, P> {
                         )
                         .await;
                     }
-                    *model = Some(self.ask(&snapshot, &asked).await);
+                    *model = Some(Asked {
+                        request_digest: asked.digest(),
+                        answer: self.ask(&snapshot, &asked).await,
+                    });
                 }
                 Io::SendCall(send) => {
                     let started = std::time::Instant::now();
@@ -605,6 +651,7 @@ impl<P: ToolPort> Driver<'_, P> {
         snapshot: &Snapshot,
         model: Option<&ModelAnswer>,
         sent: Option<&SendResult>,
+        late: Option<LateAnswer>,
         reach: &mut Option<P::Reach>,
     ) -> Result<Facts, &'static str> {
         use zupflow_core::runs::state::Continuation;
@@ -617,12 +664,13 @@ impl<P: ToolPort> Driver<'_, P> {
         facts.last_attempt = self.last_attempt;
         facts.model = model.cloned();
         facts.sent = sent.cloned();
+        facts.late_answer = late;
         *reach = None;
         let control = &snapshot.control;
         let holds = self.claim == Some(control.owner_epoch) && control.owner_claimant == Some(self.claimant);
-        // An outcome to record, a claim to make, or a claim lost: nothing
-        // else is read.
-        if facts.sent.is_some() || !holds {
+        // An outcome or a late answer to record, a claim to make, or a claim
+        // lost: nothing else is read.
+        if facts.sent.is_some() || facts.late_answer.is_some() || !holds {
             return Ok(facts);
         }
         match control.continuation {

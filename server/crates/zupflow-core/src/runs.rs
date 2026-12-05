@@ -206,8 +206,14 @@ pub struct ChannelAdmission {
     pub message_ids: Vec<ChannelMessageId>,
 }
 
-/// The contract's `RunUsage`: the run's committed turns' tokens, summed
-/// ([`crate::models::TokenUsage`] says what each counts), and its calls.
+/// The contract's `RunUsage`: the tokens of every answer the run's provider
+/// returned, summed ([`crate::models::TokenUsage`] says what each counts),
+/// whether or not the answer became a turn of the run, and its calls.
+///
+/// An answer that came back after the run was cancelled, or after another
+/// worker took the run over, is counted: the provider answered it. A request
+/// that got no answer isn't, since nobody knows what it took:
+/// `attempts_without_usage` says how many of those may have been worked on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RunUsage {
     pub input_tokens: u64,
@@ -218,6 +224,65 @@ pub struct RunUsage {
     pub cache_write_input_tokens: u64,
     /// Calls sent to an app's server.
     pub tool_calls: u64,
+    /// Requests sent to the model, answered or not.
+    pub model_attempts: u64,
+    /// The requests among them that timed out or were abandoned with no
+    /// answer kept: the provider may have worked on them, and their tokens
+    /// are in no count here.
+    pub attempts_without_usage: u64,
+}
+
+/// One request a run sent its model, as the API shows it: the contract's
+/// `ModelAttempt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub run_id: RunId,
+    /// From 0.
+    pub turn: u32,
+    /// From 1, within its turn.
+    pub attempt: u32,
+    pub state: AttemptState,
+    /// Whether its answer became the run's turn.
+    pub committed: bool,
+    /// Sent, and no answer came in time.
+    pub timed_out: bool,
+    /// The provider's model ID the run calls.
+    pub model: String,
+    /// The organization's model; `None` for a run from before organizations
+    /// had models.
+    pub model_id: Option<crate::ids::ModelId>,
+    /// What the provider counted for its answer; `None` without one.
+    pub usage: Option<state::Usage>,
+    pub created_at: Timestamp,
+    /// When it was answered, abandoned or given up on; `None` while the
+    /// request is out.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Where a request to the model stands, as the API shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    /// Sent, or about to be; nothing came of it yet.
+    Prepared,
+    /// The provider answered, and its tokens are counted.
+    Answered,
+    /// The run moved on without an answer from it: its worker stopped, or
+    /// the run ended first.
+    Abandoned,
+    /// The provider gave no answer.
+    Unanswered,
+}
+
+impl AttemptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Answered => "answered",
+            Self::Abandoned => "abandoned",
+            Self::Unanswered => "unanswered",
+        }
+    }
 }
 
 /// Why a run or a call failed: a stable code and a message written for a
@@ -303,6 +368,7 @@ pub struct QueuedJob {
 pub enum RunEventType {
     RunQueued,
     RunStarted,
+    ModelAnswered,
     MessageAssistant,
     ChannelMessagesReceived,
     ToolCallStarted,
@@ -317,9 +383,10 @@ pub enum RunEventType {
 }
 
 impl RunEventType {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::RunQueued,
         Self::RunStarted,
+        Self::ModelAnswered,
         Self::MessageAssistant,
         Self::ChannelMessagesReceived,
         Self::ToolCallStarted,
@@ -337,6 +404,7 @@ impl RunEventType {
         match self {
             Self::RunQueued => "run.queued",
             Self::RunStarted => "run.started",
+            Self::ModelAnswered => "model.answered",
             Self::MessageAssistant => "message.assistant",
             Self::ChannelMessagesReceived => "channel_messages.received",
             Self::ToolCallStarted => "tool_call.started",
@@ -479,7 +547,7 @@ pub struct OrganizationRunFilter {
     pub status: Option<RunStatus>,
 }
 
-/// One page, newest first.
+/// One page of a list, in the list's own order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page<T> {
     pub items: Vec<T>,

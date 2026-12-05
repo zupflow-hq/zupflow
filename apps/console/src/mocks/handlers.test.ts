@@ -3928,6 +3928,60 @@ describe("model providers", () => {
     }
   });
 
+  it("keeps every request a run sent its model, and counts only the ones that were answered", async () => {
+    const { advanceRun, cancelRun } = await import("./runner");
+    const tokens = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens"] as const;
+    // Every seeded run's usage is its requests' answers, summed, whatever became of it.
+    const seeded = db().runs.filter((r) => r.organization_id === northwind());
+    expect(seeded.some((r) => r.status === "failed" && r.usage.attempts_without_usage > 0)).toBe(true);
+    for (const run of seeded) {
+      for (const field of tokens) {
+        expect(
+          run.attempts.reduce((n, a) => n + (a.usage?.[field] ?? 0), 0),
+          `${run.status} ${field}`,
+        ).toBe(run.usage[field]);
+      }
+      expect(run.attempts).toHaveLength(run.usage.model_attempts);
+      expect(run.attempts.filter((a) => a.usage === null && a.state !== "prepared")).toHaveLength(
+        run.usage.attempts_without_usage,
+      );
+      const answered = timelineOf(db(), run).filter((e) => e.type === "model.answered");
+      expect(answered).toHaveLength(run.attempts.filter((a) => a.usage !== null).length);
+    }
+
+    // A run cancelled while its request is out: the request is abandoned, with nothing to count.
+    const qa = ws("qa-playground");
+    const agent = await owner.agents.create(qa.id, { name: "Counted", description: "", instructions: "" });
+    const started = await owner.runs.create(qa.id, agent.id, { input: "hi" });
+    const run = must(
+      db().runs.find((r) => r.organization_id === northwind() && r.workspace_id === qa.id && r.id === started.id),
+    );
+    advanceRun(db(), run, new Date().toISOString(), () => 0.5);
+    expect(run.attempts.map((a) => [a.state, a.usage])).toEqual([["prepared", null]]);
+    expect([run.usage.model_attempts, run.usage.attempts_without_usage, run.usage.input_tokens]).toEqual([1, 0, 0]);
+    cancelRun(db(), run, "Jordan Lee", new Date().toISOString());
+    const [attempt] = (await owner.runs.attempts(qa.id, run.id)).items;
+    expect(attempt).toMatchObject({
+      run_id: run.id,
+      turn: 0,
+      attempt: 1,
+      state: "abandoned",
+      committed: false,
+      timed_out: false,
+      usage: null,
+      model: run.model.provider_model_id,
+      model_id: run.model.model_id,
+    });
+    expect(attempt?.finished_at).not.toBeNull();
+    const cancelled = await owner.runs.get(qa.id, run.id);
+    expect([cancelled.usage.model_attempts, cancelled.usage.attempts_without_usage]).toEqual([1, 1]);
+    const ending = (await owner.runs.events(qa.id, run.id)).at(-1);
+    expect(ending?.type === "run.cancelled" ? ending.data.usage : null).toEqual(cancelled.usage);
+    // Another workspace's ID for the run finds nothing.
+    const elsewhere = await failure(owner.runs.attempts(ws("acme-sandbox").id, run.id));
+    expect(elsewhere.status).toBe(404);
+  });
+
   it("starts a run on its agent's model, and fails it when the provider refuses the connection's key", async () => {
     const { advanceRun } = await import("./runner");
     const qa = ws("qa-playground");

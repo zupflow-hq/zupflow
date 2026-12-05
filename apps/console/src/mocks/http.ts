@@ -22,6 +22,7 @@ import type {
   Member,
   MemberRole,
   Model,
+  ModelAttempt,
   ModelConnection,
   Organization,
   OrganizationId,
@@ -932,8 +933,25 @@ export function toAgent(a: AgentRow): Agent {
 export function toRun(r: RunRow): Run {
   const agent = db().agents.find((a) => sameWorkspace(a, r) && a.id === r.agent_id);
   // The run's model shows in its `run.started` event, not on the run.
-  const { plan: _plan, organization_id: _organization, model: _model, prompt_tokens: _prompt, ...rest } = r;
+  const {
+    plan: _plan,
+    organization_id: _organization,
+    model: _model,
+    prompt_tokens: _prompt,
+    attempts: _attempts,
+    ...rest
+  } = r;
   return { ...rest, agent_name: agent?.name ?? "Deleted agent" };
+}
+
+/** A run's requests to its model as the API returns them: each names its run and the model the run calls. */
+export function toModelAttempts(r: RunRow): ModelAttempt[] {
+  return r.attempts.map(({ reads: _reads, ...attempt }) => ({
+    run_id: r.id,
+    ...attempt,
+    model: r.model.provider_model_id,
+    model_id: r.model.model_id,
+  }));
 }
 
 /** A stored run event as the API returns it. */

@@ -132,6 +132,7 @@ fn arguments() -> Map<String, Value> {
 /// A run as `admit` leaves it.
 fn fresh() -> Snapshot {
     Snapshot {
+        usage: Usage::default(),
         organization_id: organization(),
         workspace_id: workspace(),
         run_id: run_id(),
@@ -179,6 +180,7 @@ fn awaiting_model() -> Snapshot {
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 0,
         attempt: 1,
         state: ModelAttemptState::Prepared,
@@ -228,6 +230,7 @@ fn with_calls(continuation: Continuation, calls: Vec<CallRecord>) -> Snapshot {
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 0,
         attempt: 1,
         state: ModelAttemptState::Answered,
@@ -1284,8 +1287,178 @@ fn a_failed_or_unusable_answer_fails_the_run_and_an_unavailable_one_yields() {
             decisions: vec![(0, allow()), (1, allow())],
             ..claimed()
         };
-        assert_eq!(failure_code(&planned(&snapshot, &unusable)), "model_failed");
+        // The provider answered and counted it: its tokens are kept with
+        // the attempt, under no claim, before the run fails.
+        let mut run = snapshot.clone();
+        let kept = step(&mut run, &unusable);
+        assert!(matches!(operation(&kept), Operation::RecordAnswer(_)), "{kept:?}");
+        assert_eq!(guards(&kept), Guards::default());
+        assert_eq!(run.control.continuation, snapshot.control.continuation);
+        assert_eq!(run.model_attempts[0].state, ModelAttemptState::Prepared);
+        let failed = step(&mut run, &unusable);
+        assert_eq!(failure_code(&failed), "model_failed");
+        assert_eq!(run.control.status, RunStatus::Failed);
+        assert_eq!(run.model_attempts[0].state, ModelAttemptState::Abandoned);
+        assert_eq!(
+            run.model_attempts[0].usage,
+            Some(Usage::from(completion(Reply::Text(String::new())).usage))
+        );
+        assert_eq!(run.usage, Usage::from(completion(Reply::Text(String::new())).usage));
+        assert!(run.turns.is_empty(), "no turn was made of it");
     }
+}
+
+/// The answer to attempt `attempt` of turn 0, as the worker that asked holds
+/// it once the run moved on.
+fn late(run: &Snapshot, attempt: u32) -> LateAnswer {
+    let recorded = run.model_attempt(0, attempt).expect("the attempt");
+    LateAnswer {
+        turn: 0,
+        attempt,
+        request_digest: recorded.request_digest,
+        usage: Usage::from(completion(Reply::Text("Done.".to_owned())).usage),
+    }
+}
+
+#[test]
+fn an_answer_that_arrives_after_a_cancel_is_counted_and_makes_no_turn() {
+    let mut run = awaiting_model();
+    let cancelled = cancel(
+        organization(),
+        workspace(),
+        &run,
+        caller(1),
+        RunTrigger::Api,
+        canceller(),
+    )
+    .expect("cancels");
+    commit(&mut run, &cancelled, at(0));
+    assert_eq!(run.control.status, RunStatus::Cancelled);
+    assert_eq!(run.model_attempts[0].state, ModelAttemptState::Abandoned);
+    assert_eq!(run.usage, Usage::default());
+    // The worker's answer comes back to a run that no longer waits on it.
+    let holding = Facts {
+        late_answer: Some(late(&run, 1)),
+        ..claimed()
+    };
+    let plan = step(&mut run, &holding);
+    let Operation::RecordAnswer(recorded) = operation(&plan) else {
+        panic!("records the answer: {plan:?}");
+    };
+    assert_eq!((recorded.turn, recorded.attempt), (0, 1));
+    // Under no claim and past the cancel: the attempt alone fences it.
+    assert_eq!(guards(&plan), Guards::default());
+    assert_eq!(plan.io(), &Io::Nothing);
+    assert_eq!(run.control.status, RunStatus::Cancelled);
+    assert_eq!(run.control.continuation, Continuation::Done);
+    assert!(run.turns.is_empty(), "no turn is committed");
+    assert_eq!(run.model_attempts[0].state, ModelAttemptState::Abandoned);
+    assert_eq!(run.usage, late(&run, 1).usage);
+    // Once: the same answer again writes nothing.
+    assert_eq!(planned(&run, &holding), Plan::Idle(Idle::Recorded));
+    assert_eq!(planned(&run, &claimed()), Plan::Idle(Idle::Finished));
+}
+
+#[test]
+fn a_taken_over_attempts_answer_is_counted_once() {
+    let mut run = fresh();
+    step(&mut run, &facts());
+    step(&mut run, &claimed());
+    // Worker 1's lease lapses while its model call is out; worker 2 takes
+    // the run and asks again.
+    let later = at(Limits::default().lease_ms as i64 + 1);
+    let second = |claim| Facts {
+        claimant: Some(claimant(2)),
+        claim,
+        now: later,
+        ..facts()
+    };
+    step(&mut run, &second(None));
+    step(&mut run, &second(Some(2)));
+    assert_eq!(
+        run.control.continuation,
+        Continuation::AwaitModel { turn: 0, attempt: 2 }
+    );
+    // Worker 1's answer comes back: counted on its own attempt, the run
+    // still worker 2's, at the same step.
+    let first = Facts {
+        late_answer: Some(late(&run, 1)),
+        now: later,
+        ..claimed()
+    };
+    let plan = step(&mut run, &first);
+    assert!(matches!(operation(&plan), Operation::RecordAnswer(_)), "{plan:?}");
+    assert_eq!(guards(&plan), Guards::default());
+    assert_eq!(run.control.owner_epoch, 2);
+    assert_eq!(run.control.owner_claimant, Some(claimant(2)));
+    assert_eq!(
+        run.control.continuation,
+        Continuation::AwaitModel { turn: 0, attempt: 2 }
+    );
+    assert_eq!(run.usage, late(&run, 1).usage);
+    assert_eq!(planned(&run, &first), Plan::Idle(Idle::Recorded), "never twice");
+    // Worker 2's own answer becomes the turn, and is counted with it.
+    step(
+        &mut run,
+        &Facts {
+            model: Some(answered(0, 2, Reply::Text("Done.".to_owned()))),
+            ..second(Some(2))
+        },
+    );
+    assert_eq!(run.control.status, RunStatus::Completed);
+    assert_eq!(run.turns.len(), 1);
+    let one = late(&run, 1).usage;
+    assert_eq!(run.usage.input_tokens, one.input_tokens * 2);
+    assert_eq!(run.usage.output_tokens, one.output_tokens * 2);
+    let kept: Vec<_> = run
+        .model_attempts
+        .iter()
+        .map(|attempt| (attempt.state, attempt.usage.is_some()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (ModelAttemptState::Abandoned, true),
+            (ModelAttemptState::Answered, true)
+        ]
+    );
+}
+
+#[test]
+fn a_late_answer_is_kept_only_by_the_attempt_it_was_sent_as() {
+    let mut run = awaiting_model();
+    let cancelled = cancel(
+        organization(),
+        workspace(),
+        &run,
+        caller(1),
+        RunTrigger::Api,
+        canceller(),
+    )
+    .expect("cancels");
+    commit(&mut run, &cancelled, at(0));
+    let with = |answer: LateAnswer| Facts {
+        late_answer: Some(answer),
+        ..claimed()
+    };
+    // Another request's digest, an attempt that isn't recorded, and one the
+    // provider gave no answer to: none keeps it.
+    let other = LateAnswer {
+        request_digest: Sha256Digest::of(b"another request"),
+        ..late(&run, 1)
+    };
+    assert_eq!(planned(&run, &with(other)), Plan::Idle(Idle::Recorded));
+    let missing = LateAnswer {
+        attempt: 2,
+        ..late(&run, 1)
+    };
+    assert_eq!(planned(&run, &with(missing)), Plan::Idle(Idle::Recorded));
+    let mut unanswered = run.clone();
+    unanswered.model_attempts[0].state = ModelAttemptState::Unanswered;
+    assert_eq!(
+        planned(&unanswered, &with(late(&unanswered, 1))),
+        Plan::Idle(Idle::Recorded)
+    );
 }
 
 #[test]
@@ -2673,6 +2846,7 @@ fn commit(snapshot: &mut Snapshot, request: &TransitionRequest, now: Timestamp) 
                 }
             }
             snapshot.model_attempts.push(ModelAttempt {
+                usage: None,
                 turn: prepare.turn,
                 attempt: prepare.attempt,
                 state: ModelAttemptState::Prepared,
@@ -2685,8 +2859,11 @@ fn commit(snapshot: &mut Snapshot, request: &TransitionRequest, now: Timestamp) 
             for attempt in &mut snapshot.model_attempts {
                 if attempt.turn == commit.turn && attempt.attempt == commit.attempt {
                     attempt.state = ModelAttemptState::Answered;
+                    assert_eq!(attempt.usage, None, "an answer counted once");
+                    attempt.usage = Some(commit.usage);
                 }
             }
+            add_usage(snapshot, commit.usage);
             snapshot.turns.push(CommittedTurn {
                 turn: commit.turn,
                 text: commit.text.clone(),
@@ -2709,6 +2886,19 @@ fn commit(snapshot: &mut Snapshot, request: &TransitionRequest, now: Timestamp) 
                     attempts: Vec::new(),
                 });
             }
+        }
+        Operation::RecordAnswer(answer) => {
+            assert_eq!(*guards, Guards::default(), "fenced by the attempt alone");
+            let recorded = snapshot
+                .model_attempts
+                .iter_mut()
+                .find(|recorded| (recorded.turn, recorded.attempt) == (answer.turn, answer.attempt))
+                .expect("the attempt");
+            assert_eq!(recorded.request_digest, answer.request_digest, "its own request");
+            assert_eq!(recorded.usage, None, "an answer counted once");
+            assert_ne!(recorded.state, ModelAttemptState::Answered, "no turn was made of it");
+            recorded.usage = Some(answer.usage);
+            add_usage(snapshot, answer.usage);
         }
         Operation::Park(park) => {
             let index = call(snapshot, park.call_id);
@@ -2841,6 +3031,13 @@ fn commit(snapshot: &mut Snapshot, request: &TransitionRequest, now: Timestamp) 
     if control.status.is_terminal() {
         control.lease_until = None;
     }
+}
+
+fn add_usage(snapshot: &mut Snapshot, usage: Usage) {
+    snapshot.usage.input_tokens += usage.input_tokens;
+    snapshot.usage.output_tokens += usage.output_tokens;
+    snapshot.usage.cache_read_input_tokens += usage.cache_read_input_tokens;
+    snapshot.usage.cache_write_input_tokens += usage.cache_write_input_tokens;
 }
 
 fn abandon(snapshot: &mut Snapshot, abandons: Option<ModelAttemptRef>) {
@@ -3454,6 +3651,7 @@ fn long_floats_in_a_frozen_offer_survive_storage() {
     let read_back: Offer =
         serde_json::from_value(stored(&serde_json::to_value(&frozen).expect("writes"))).expect("reads back");
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 0,
         attempt: 1,
         state: ModelAttemptState::Prepared,
@@ -3578,6 +3776,7 @@ fn a_steer_joins_only_a_turns_first_attempt_and_is_resent_as_stored() {
         });
     }
     stored.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 1,
         attempt: 1,
         state: ModelAttemptState::Unanswered,
@@ -3654,6 +3853,7 @@ fn channel_awaiting_model() -> Snapshot {
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 0,
         attempt: 1,
         state: ModelAttemptState::Prepared,
@@ -3820,6 +4020,7 @@ fn an_empty_channel_answer_is_nudged_once_then_fails_the_run() {
 
     // A second empty answer fails it.
     nudged.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 1,
         attempt: 1,
         state: ModelAttemptState::Prepared,
@@ -3897,6 +4098,7 @@ fn channel_after_reply(state: CallState) -> Snapshot {
         panic!("calls the model");
     };
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 1,
         attempt: 1,
         state: ModelAttemptState::Prepared,
@@ -4146,6 +4348,7 @@ fn every_later_attempt_sends_the_memory_its_first_froze() {
         .expect("a request")
         .digest();
     snapshot.model_attempts.push(ModelAttempt {
+        usage: None,
         turn: 0,
         attempt: 1,
         state: ModelAttemptState::Prepared,

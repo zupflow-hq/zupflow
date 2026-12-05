@@ -144,6 +144,7 @@ export async function snapshotOf(client: ZupflowClient, t: Tenant): Promise<stri
     await Promise.all(agents.map((a) => client.grants.list(w, a.id))),
     runs,
     await client.runs.events(w, t.run.id),
+    (await client.runs.attempts(w, t.run.id, { limit: 100 })).items,
     await client.installations.list(w),
     await Promise.all((await client.installations.list(w)).map((i) => client.installations.tools(w, i.id))),
     await client.connectSessions.list(w),
@@ -581,6 +582,7 @@ export function attempts(
     ["[victim workspace] start run", () => r.runs.create(w, v.agent.id, { input: "hi" })],
     ["[victim workspace] get run", () => r.runs.get(w, v.run.id)],
     ["[victim workspace] run events", () => r.runs.events(w, v.run.id)],
+    ["[victim workspace] run attempts", () => r.runs.attempts(w, v.run.id)],
     ["[victim workspace] cancel run", () => r.runs.cancel(w, v.run.id)],
     [
       "[victim workspace] approve",
@@ -717,6 +719,7 @@ export function attempts(
     ["[own workspace] cancel victim run", () => r.runs.cancel(own.workspace.id, v.run.id)],
     ["[own workspace] run via own workspace", () => r.runs.get(own.workspace.id, v.run.id)],
     ["[own workspace] run events via own workspace", () => r.runs.events(own.workspace.id, v.run.id)],
+    ["[own workspace] run attempts via own workspace", () => r.runs.attempts(own.workspace.id, v.run.id)],
     ["[own workspace] installation via own workspace", () => r.installations.get(own.workspace.id, v.installation.id)],
     [
       "[own workspace] rename victim installation",

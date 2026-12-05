@@ -69,25 +69,26 @@ use zupflow_core::models::{Completion, ModelToolCall, Reply, TokenUsage};
 use zupflow_core::runs::digest::{Sha256Digest, call_digest, memory_call_digest};
 use zupflow_core::runs::names::{Candidate, Offer, ToolHost, build_offer, memory_tool};
 use zupflow_core::runs::reducer::{
-    Approval, Facts, Gone, INSTALLATION_DISCONNECTED, INSTALLATION_REMOVED, InstallationCheck, Io, MEMORY_TYPE_REMOVED,
-    MEMORY_TYPE_REMOVED_MESSAGE, ModelAnswer, ModelResult, Plan, SendCheck, SendRequest, SendResult, Unanswered,
-    UnansweredWhy, admit, advance, calls_to_decide, cancel, fail_abandoned, refuse_waiting, resolve_approval,
+    Approval, Facts, Gone, INSTALLATION_DISCONNECTED, INSTALLATION_REMOVED, Idle, InstallationCheck, Io, LateAnswer,
+    MEMORY_TYPE_REMOVED, MEMORY_TYPE_REMOVED_MESSAGE, ModelAnswer, ModelResult, Plan, SendCheck, SendRequest,
+    SendResult, Unanswered, UnansweredWhy, admit, advance, calls_to_decide, cancel, fail_abandoned, refuse_waiting,
+    resolve_approval,
 };
 use zupflow_core::runs::state::{
     CallDecision, CallVerdict, ClaimantId, Continuation, EXECUTION_VERSION, FrozenMemory, InvocationId,
-    ModelAttemptState, RequestId, Snapshot,
+    ModelAttemptState, RequestId, Snapshot, Usage,
 };
 use zupflow_core::runs::store::{
     Applied, Durability, RUN_JOB, RUN_JOB_ATTEMPTS, Receipt, RunStore, StoreError, run_of_job,
 };
 use zupflow_core::runs::transition::{
     Authorization, AuthorizeCall, Claim, Closing, CommitTurn, Conflict, Finish, Guards, NewCall, Operation, OwnerGuard,
-    PrepareModel, RecordOutcome, RefuseWaiting, RunEnding, SendGuard, SendLease, SendOutcome, SettleUnknown,
-    Settlement, TransitionRequest, WentAway, Yield, YieldReason,
+    PrepareModel, RecordAnswer, RecordOutcome, RefuseWaiting, RunEnding, SendGuard, SendLease, SendOutcome,
+    SettleUnknown, Settlement, TransitionRequest, WentAway, Yield, YieldReason,
 };
 use zupflow_core::runs::{
-    ApprovalDecision, CallState, Failure, MemoryMode, NewRun, OrganizationRunFilter, RunEventType, RunFilter,
-    RunStatus, RunTrigger, UsageDay,
+    ApprovalDecision, AttemptState, CallState, Failure, MemoryMode, NewRun, OrganizationRunFilter, RunEventType,
+    RunFilter, RunStatus, RunTrigger, RunUsage, UsageDay,
 };
 use zupflow_core::scope::{Name, Scope};
 use zupflow_core::time::{Clock, Timestamp};
@@ -670,6 +671,7 @@ pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     refuses_a_waiting_memory_call_whose_type_went(&stores, a, b, agent_a, agent_sibling, agent_b).await;
     keeps_a_late_outcome_as_evidence(&stores, a, agent_a).await;
     abandons_a_model_attempt_a_stopped_worker_left(&stores, a, agent_a).await;
+    counts_an_answer_that_made_no_turn(&stores, a, b, agent_a, agent_b).await;
     yields_without_using_an_attempt(&stores, a, agent_a).await;
     fails_a_run_whose_model_stays_silent(&stores, a, agent_a).await;
     waits_as_the_provider_says_and_stops_at_a_second_timeout(&stores, a, agent_a).await;
@@ -1108,7 +1110,7 @@ async fn walks_a_run_through_every_step(stores: &Stores<'_>, a: Tenant, agent_a:
     .await;
     assert_eq!(
         kinds(&turn),
-        [RunEventType::MessageAssistant],
+        [RunEventType::ModelAnswered, RunEventType::MessageAssistant],
         "a refusal without a target leaves no event"
     );
     let recorded = snapshot(stores, at).await;
@@ -1281,16 +1283,22 @@ async fn walks_a_run_through_every_step(stores: &Stores<'_>, a: Tenant, agent_a:
     let done = answer(stores, at, next, epoch, Reply::Text("Done.".to_owned()), |_| allow()).await;
     assert_eq!(
         kinds(&done),
-        [RunEventType::MessageAssistant, RunEventType::RunCompleted]
+        [
+            RunEventType::ModelAnswered,
+            RunEventType::MessageAssistant,
+            RunEventType::RunCompleted
+        ]
     );
     assert_eq!(
-        done.events[1].data,
+        done.events[2].data,
         json!({ "usage": {
             "input_tokens": 20,
             "output_tokens": 6,
             "cache_read_input_tokens": 12,
             "cache_write_input_tokens": 4,
             "tool_calls": 2,
+            "model_attempts": 2,
+            "attempts_without_usage": 0,
         } }),
         "the run's totals"
     );
@@ -3176,7 +3184,17 @@ async fn cancel_beats_an_authorization_not_yet_committed(stores: &Stores<'_>, a:
         [RunEventType::RunCancelled],
         "no event for the closed calls"
     );
-    assert_eq!(cancelled.events[0].data, json!({ "cancelled_by": "Support desk" }));
+    assert_eq!(cancelled.events[0].data["cancelled_by"], json!("Support desk"));
+    assert_eq!(
+        cancelled.events[0].data["usage"],
+        json!(cancelled.run.usage),
+        "a cancelled run's ending event carries its usage, as the run reads"
+    );
+    assert_eq!(
+        (cancelled.run.usage.input_tokens, cancelled.run.usage.model_attempts),
+        (10, 1),
+        "what its one answer took"
+    );
     assert_eq!((cancelled.status, cancelled.lease_until), (RunStatus::Cancelled, None));
     refuses_without_change(
         stores,
@@ -3689,6 +3707,456 @@ async fn abandons_a_model_attempt_a_stopped_worker_left(stores: &Stores<'_>, a: 
     .await;
     answer(stores, at, rival, epoch, Reply::Text("Done.".to_owned()), |_| allow()).await;
     assert_eq!(snapshot(stores, at).await.turns.len(), 1, "one turn recorded");
+}
+
+/// What the suite's model counts for each answer ([`answer_request`]).
+fn counted() -> Usage {
+    Usage {
+        input_tokens: 10,
+        output_tokens: 3,
+        cache_read_input_tokens: 6,
+        cache_write_input_tokens: 2,
+    }
+}
+
+/// The answer to attempt `attempt` of turn 0, as the worker that asked holds
+/// it once the run moved on.
+fn late_answer(snapshot: &Snapshot, attempt: u32) -> LateAnswer {
+    LateAnswer {
+        turn: 0,
+        attempt,
+        request_digest: snapshot.model_attempt(0, attempt).expect("the attempt").request_digest,
+        usage: counted(),
+    }
+}
+
+/// The run's usage as the API shows it.
+async fn usage_of(stores: &Stores<'_>, at: At) -> RunUsage {
+    stores
+        .runs
+        .find_run(at.org, at.ws, at.run)
+        .await
+        .unwrap()
+        .expect("the run")
+        .usage
+}
+
+/// An answer that comes back to a run that moved on makes no turn, and its
+/// tokens are the run's all the same: kept once on its attempt, fenced by
+/// the attempt alone, in the run's totals and on its timeline. The run's
+/// requests to its model are read in its own scope only.
+async fn counts_an_answer_that_made_no_turn(
+    stores: &Stores<'_>,
+    a: Tenant,
+    b: Tenant,
+    agent_a: AgentId,
+    agent_b: AgentId,
+) {
+    let org = a.organization_id;
+    let at = admitted(stores, org, a.workspace, agent_a, "Taken over").await;
+    assert_eq!(usage_of(stores, at).await, RunUsage::default(), "nothing asked yet");
+    let who = claimant();
+    let first = claim(stores, at, who).await;
+    prepare(stores, at, who, first).await;
+    assert_eq!(
+        usage_of(stores, at).await,
+        RunUsage {
+            model_attempts: 1,
+            ..RunUsage::default()
+        },
+        "a request that is out is counted, with no tokens yet"
+    );
+    // The first worker's lease lapses with its request out; a rival takes
+    // the run and asks again.
+    stores.clock.advance(LEASE);
+    let rival = claimant();
+    let epoch = claim(stores, at, rival).await;
+    step(stores, at, &facts(stores, rival, Some(epoch))).await;
+    assert_eq!(
+        usage_of(stores, at).await,
+        RunUsage {
+            model_attempts: 2,
+            attempts_without_usage: 1,
+            ..RunUsage::default()
+        },
+        "an abandoned request has no usage, and the run says so"
+    );
+
+    // The first worker's answer comes back: counted on its own attempt,
+    // under no claim, the run still the rival's at the same step.
+    let before = snapshot(stores, at).await;
+    let mut holding = facts(stores, who, Some(first));
+    holding.late_answer = Some(late_answer(&before, 1));
+    let (plan, receipt) = step(stores, at, &holding).await;
+    let record = request(&plan);
+    assert!(matches!(record.operation(), Operation::RecordAnswer(_)), "{record:?}");
+    assert_eq!(*record.guards(), Guards::default(), "fenced by the attempt alone");
+    assert_eq!(plan.io(), &Io::Nothing);
+    assert_eq!(kinds(&receipt), [RunEventType::ModelAnswered]);
+    assert_eq!(
+        receipt.events[0].data,
+        json!({
+            "turn": 0,
+            "attempt": 1,
+            "model": "model-a",
+            "usage": counted(),
+            "committed": false,
+        }),
+        "the timeline says what this answer alone took, and that no turn was made of it"
+    );
+    let after = snapshot(stores, at).await;
+    assert_eq!(
+        (
+            after.control.status,
+            after.control.continuation,
+            after.control.owner_epoch
+        ),
+        (
+            RunStatus::Running,
+            Continuation::AwaitModel { turn: 0, attempt: 2 },
+            epoch
+        ),
+        "the run is where it was, and still the rival's"
+    );
+    assert_eq!(
+        after.control.lease_until, before.control.lease_until,
+        "its lease untouched"
+    );
+    assert_eq!(after.turns.len(), 0, "no turn was made of it");
+    assert_eq!(
+        after
+            .model_attempts
+            .iter()
+            .map(|attempt| (attempt.state, attempt.usage))
+            .collect::<Vec<_>>(),
+        [
+            (ModelAttemptState::Abandoned, Some(counted())),
+            (ModelAttemptState::Prepared, None)
+        ]
+    );
+    assert_eq!(after.usage, counted(), "the snapshot's totals count it");
+    assert_eq!(
+        usage_of(stores, at).await,
+        RunUsage {
+            input_tokens: 10,
+            output_tokens: 3,
+            cache_read_input_tokens: 6,
+            cache_write_input_tokens: 2,
+            model_attempts: 2,
+            ..RunUsage::default()
+        },
+        "the run's usage counts it, and no request is left without usage"
+    );
+
+    // Once: a replay answers the same receipt, and nothing counts it again.
+    assert_eq!(committed(apply(stores, at, &record).await).events, receipt.events);
+    assert_eq!(snapshot(stores, at).await.usage, counted(), "a replay counts nothing");
+    assert_eq!(
+        plan_idle_as(stores, at, &holding).await,
+        Some(Idle::Recorded),
+        "the same answer again has nothing to write"
+    );
+    let again = |usage: Usage, digest: Sha256Digest, attempt: u32| {
+        Operation::RecordAnswer(RecordAnswer {
+            turn: 0,
+            attempt,
+            request_digest: digest,
+            usage,
+        })
+    };
+    let digest = |attempt: u32| before.model_attempt(0, attempt).expect("the attempt").request_digest;
+    for (operation, guards, why) in [
+        (
+            again(counted(), digest(1), 1),
+            Guards::default(),
+            "an attempt that has its usage",
+        ),
+        (
+            again(counted(), Sha256Digest::of(b"another request"), 2),
+            Guards::default(),
+            "another request's digest",
+        ),
+        (
+            again(counted(), digest(2), 3),
+            Guards::default(),
+            "an attempt that isn't recorded",
+        ),
+        (
+            again(counted(), digest(2), 2),
+            owner(epoch, rival, true),
+            "an answer's usage guarded by a claim",
+        ),
+    ] {
+        let refused = by_hand(stores, at, guards, operation).await;
+        refuses_with_nothing_written(stores, at, &refused, why).await;
+    }
+    // Another workspace's, or another organization's, request for the run
+    // finds nothing.
+    for (other_org, other_ws) in [(org, a.sibling), (b.organization_id, b.workspace)] {
+        let foreign = TransitionRequest::new(
+            other_org,
+            other_ws,
+            at.run,
+            snapshot(stores, at).await.control.revision,
+            Guards::default(),
+            again(counted(), digest(2), 2),
+        );
+        assert_eq!(
+            stores.runs.apply(other_org, other_ws, &foreign).await,
+            Err(StoreError::NotFound),
+            "a late answer for a run that isn't in that scope"
+        );
+    }
+    assert_eq!(
+        snapshot(stores, at).await.usage,
+        counted(),
+        "none of them counted anything"
+    );
+
+    // The rival's own answer becomes the turn, counted with it, and the
+    // run's ending event carries the whole.
+    let done = answer(stores, at, rival, epoch, Reply::Text("Done.".to_owned()), |_| allow()).await;
+    assert_eq!(
+        kinds(&done),
+        [
+            RunEventType::ModelAnswered,
+            RunEventType::MessageAssistant,
+            RunEventType::RunCompleted
+        ]
+    );
+    assert_eq!(done.events[0].data["committed"], json!(true));
+    assert_eq!(done.events[0].data["attempt"], json!(2));
+    let total = RunUsage {
+        input_tokens: 20,
+        output_tokens: 6,
+        cache_read_input_tokens: 12,
+        cache_write_input_tokens: 4,
+        model_attempts: 2,
+        ..RunUsage::default()
+    };
+    assert_eq!(usage_of(stores, at).await, total);
+    assert_eq!(done.events[2].data, json!({ "usage": total }));
+
+    // Its requests, oldest first, a page at a time.
+    let page = stores.runs.list_attempts(at.org, at.ws, at.run, None, 1).await.unwrap();
+    assert_eq!((page.items.len(), page.total), (1, 2));
+    let cursor = page.next_cursor.clone().expect("a second page");
+    let rest = stores
+        .runs
+        .list_attempts(at.org, at.ws, at.run, Some(&cursor), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rest.items.len(), rest.next_cursor.as_deref(), rest.total),
+        (1, None, 2)
+    );
+    let all = stores.runs.list_attempts(at.org, at.ws, at.run, None, 0).await.unwrap();
+    assert_eq!(all.items.len(), 1, "a limit below 1 is 1");
+    let all = stores
+        .runs
+        .list_attempts(at.org, at.ws, at.run, None, u32::MAX)
+        .await
+        .unwrap();
+    assert_eq!(all.items, [page.items, rest.items].concat());
+    assert_eq!(
+        all.items
+            .iter()
+            .map(|attempt| (
+                attempt.run_id,
+                attempt.turn,
+                attempt.attempt,
+                attempt.state,
+                attempt.committed,
+                attempt.timed_out,
+                attempt.usage,
+                attempt.model.as_str(),
+                attempt.model_id.is_some(),
+                attempt.finished_at.is_some(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                at.run,
+                0,
+                1,
+                AttemptState::Answered,
+                false,
+                false,
+                Some(counted()),
+                "model-a",
+                true,
+                true
+            ),
+            (
+                at.run,
+                0,
+                2,
+                AttemptState::Answered,
+                true,
+                false,
+                Some(counted()),
+                "model-a",
+                true,
+                true
+            ),
+        ],
+        "answered wherever the provider's count is kept; committed only where a turn was made of it"
+    );
+    // A cursor is its own run's; the list is read in the run's scope only.
+    let other = admitted(stores, org, a.workspace, agent_a, "Another run").await;
+    assert_eq!(
+        stores
+            .runs
+            .list_attempts(other.org, other.ws, other.run, Some(&cursor), 1)
+            .await,
+        Err(StoreError::InvalidCursor),
+        "another run's cursor"
+    );
+    assert_eq!(
+        stores
+            .runs
+            .list_attempts(at.org, at.ws, at.run, Some("not a cursor"), 1)
+            .await,
+        Err(StoreError::InvalidCursor)
+    );
+    let none = stores
+        .runs
+        .list_attempts(other.org, other.ws, other.run, None, 10)
+        .await
+        .unwrap();
+    assert_eq!((none.items.len(), none.next_cursor, none.total), (0, None, 0));
+    for (other_org, other_ws) in [
+        (org, a.sibling),
+        (b.organization_id, b.workspace),
+        (b.organization_id, a.workspace),
+    ] {
+        assert_eq!(
+            stores.runs.list_attempts(other_org, other_ws, at.run, None, 10).await,
+            Err(StoreError::NotFound),
+            "a run's requests are read in its own organization and workspace only"
+        );
+    }
+    let theirs = admitted(stores, b.organization_id, b.workspace, agent_b, "Theirs").await;
+    assert_eq!(
+        stores.runs.list_attempts(org, a.workspace, theirs.run, None, 10).await,
+        Err(StoreError::NotFound)
+    );
+
+    // Cancelled with its request out: the ending event counts the request
+    // as one without usage; the answer that then comes back is counted on
+    // the cancelled run, which stays cancelled.
+    let at = admitted(stores, org, a.workspace, agent_a, "Cancelled mid-answer").await;
+    let who = claimant();
+    let epoch = claim(stores, at, who).await;
+    prepare(stores, at, who, epoch).await;
+    let stop = cancel(
+        at.org,
+        at.ws,
+        &snapshot(stores, at).await,
+        caller(),
+        RunTrigger::Api,
+        person(),
+    )
+    .unwrap();
+    let stopped = committed(apply(stores, at, &stop).await);
+    assert_eq!(kinds(&stopped), [RunEventType::RunCancelled]);
+    let abandoned = RunUsage {
+        model_attempts: 1,
+        attempts_without_usage: 1,
+        ..RunUsage::default()
+    };
+    assert_eq!(stopped.events[0].data["usage"], json!(abandoned));
+    assert_eq!(usage_of(stores, at).await, abandoned);
+    let mut holding = facts(stores, who, Some(epoch));
+    holding.late_answer = Some(late_answer(&snapshot(stores, at).await, 1));
+    let (plan, receipt) = step(stores, at, &holding).await;
+    assert!(matches!(request(&plan).operation(), Operation::RecordAnswer(_)));
+    assert_eq!(kinds(&receipt), [RunEventType::ModelAnswered]);
+    assert_eq!(
+        (receipt.status, receipt.continuation, receipt.lease_until),
+        (RunStatus::Cancelled, Continuation::Done, None)
+    );
+    let run = stores.runs.find_run(at.org, at.ws, at.run).await.unwrap().unwrap();
+    assert_eq!(
+        (run.status, run.finished_at, run.output.clone()),
+        (RunStatus::Cancelled, Some(stopped.committed_at), None),
+        "the run ended when it was cancelled, and stays so"
+    );
+    assert_eq!(
+        run.usage,
+        RunUsage {
+            input_tokens: 10,
+            output_tokens: 3,
+            cache_read_input_tokens: 6,
+            cache_write_input_tokens: 2,
+            model_attempts: 1,
+            ..RunUsage::default()
+        }
+    );
+    assert_eq!(snapshot(stores, at).await.turns.len(), 0, "no turn is committed");
+    assert_eq!(plan_idle_as(stores, at, &holding).await, Some(Idle::Recorded));
+    assert!(
+        run_job(stores, at).await.is_none(),
+        "nothing takes a cancelled run forward"
+    );
+
+    // A request the provider didn't answer in time has no usage either; one
+    // it couldn't take (it was unavailable) isn't counted as possibly billed.
+    let at = admitted(stores, org, a.workspace, agent_a, "Unanswered").await;
+    for (attempt, why, without) in [(1, UnansweredWhy::TimedOut, 1), (2, UnansweredWhy::NoAnswer, 1)] {
+        let job = run_job(stores, at).await.expect("its job");
+        let who = claimant();
+        let epoch = claim(stores, at, who).await;
+        prepare(stores, at, who, epoch).await;
+        let mut silent = facts(stores, who, Some(epoch));
+        silent.model = Some(ModelAnswer {
+            turn: 0,
+            attempt,
+            result: ModelResult::Unavailable(Unanswered::because(why)),
+        });
+        step(stores, at, &silent).await;
+        assert_eq!(
+            usage_of(stores, at).await,
+            RunUsage {
+                model_attempts: u64::from(attempt),
+                attempts_without_usage: without,
+                ..RunUsage::default()
+            },
+            "{why:?}"
+        );
+        // An answer for it is kept by no attempt: the provider gave none.
+        let mut holding = facts(stores, who, Some(epoch));
+        holding.late_answer = Some(late_answer(&snapshot(stores, at).await, attempt));
+        assert_eq!(plan_idle_as(stores, at, &holding).await, Some(Idle::Recorded));
+        let _ = job;
+        stores.clock.advance(Duration::from_secs(60));
+    }
+    let listed = stores
+        .runs
+        .list_attempts(at.org, at.ws, at.run, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .map(|attempt| (attempt.state, attempt.timed_out, attempt.usage, attempt.committed))
+            .collect::<Vec<_>>(),
+        [
+            (AttemptState::Unanswered, true, None, false),
+            (AttemptState::Unanswered, false, None, false)
+        ]
+    );
+    jobs_of(stores, RUN_JOB, None).await;
+    drain_announcements(stores).await;
+}
+
+/// Why `advance` has nothing to apply for the run with `facts`, if it hasn't.
+async fn plan_idle_as(stores: &Stores<'_>, at: At, facts: &Facts) -> Option<Idle> {
+    match plan(stores, at, facts).await {
+        Plan::Idle(idle) => Some(idle),
+        Plan::Apply { .. } => None,
+    }
 }
 
 /// A yield lets the claim go at a safe boundary and postpones the run's job

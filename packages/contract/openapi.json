@@ -4392,6 +4392,92 @@
           "updated_at"
         ]
       },
+      "ModelAttempt": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "$ref": "#/components/schemas/RunId"
+          },
+          "turn": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The turn it asks for, from 0."
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Its place among the turn's requests, from 1."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "prepared",
+              "answered",
+              "abandoned",
+              "unanswered"
+            ]
+          },
+          "committed": {
+            "type": "boolean",
+            "description": "Whether its answer became the run's turn. An `answered` attempt that isn't committed came back to a run that had moved on, or gave an answer no turn could be made of: its tokens are counted all the same."
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "`unanswered` because it was sent and no answer came in time."
+          },
+          "model": {
+            "type": "string"
+          },
+          "model_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Instant"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Instant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "run_id",
+          "turn",
+          "attempt",
+          "state",
+          "committed",
+          "timed_out",
+          "model",
+          "model_id",
+          "usage",
+          "created_at",
+          "finished_at"
+        ]
+      },
       "ModelConnection": {
         "type": "object",
         "properties": {
@@ -5322,6 +5408,72 @@
               },
               "type": {
                 "type": "string",
+                "const": "model.answered"
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "turn": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "attempt": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "usage": {
+                    "$ref": "#/components/schemas/TokenUsage"
+                  },
+                  "committed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "turn",
+                  "attempt",
+                  "model",
+                  "usage",
+                  "committed"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "run_id",
+              "workspace_id",
+              "sequence",
+              "created_at",
+              "type",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/RunEventId"
+              },
+              "run_id": {
+                "$ref": "#/components/schemas/RunId"
+              },
+              "workspace_id": {
+                "$ref": "#/components/schemas/WorkspaceId"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "created_at": {
+                "$ref": "#/components/schemas/Instant"
+              },
+              "type": {
+                "type": "string",
                 "const": "message.assistant"
               },
               "data": {
@@ -6125,10 +6277,14 @@
                 "properties": {
                   "error": {
                     "$ref": "#/components/schemas/RunError"
+                  },
+                  "usage": {
+                    "$ref": "#/components/schemas/RunUsage"
                   }
                 },
                 "required": [
-                  "error"
+                  "error",
+                  "usage"
                 ]
               }
             },
@@ -6171,10 +6327,14 @@
                 "properties": {
                   "cancelled_by": {
                     "type": "string"
+                  },
+                  "usage": {
+                    "$ref": "#/components/schemas/RunUsage"
                   }
                 },
                 "required": [
-                  "cancelled_by"
+                  "cancelled_by",
+                  "usage"
                 ]
               }
             },
@@ -6288,7 +6448,20 @@
           "tool_calls": {
             "type": "integer",
             "minimum": -9007199254740991,
-            "maximum": 9007199254740991
+            "maximum": 9007199254740991,
+            "description": "Calls sent to an app's server, a channel or the agent's memory."
+          },
+          "model_attempts": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Requests sent to the model, answered or not."
+          },
+          "attempts_without_usage": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The requests among `model_attempts` that timed out or were abandoned with no answer kept. The provider may have worked on them; their tokens are in no count here."
           }
         },
         "required": [
@@ -6296,7 +6469,9 @@
           "output_tokens",
           "cache_read_input_tokens",
           "cache_write_input_tokens",
-          "tool_calls"
+          "tool_calls",
+          "model_attempts",
+          "attempts_without_usage"
         ]
       },
       "RunWaitingForApprovalWebhookEvent": {
@@ -6505,6 +6680,41 @@
           "verify_url",
           "instructions",
           "docs_url"
+        ]
+      },
+      "TokenUsage": {
+        "type": "object",
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Every token the model read, those read from or written to the provider's prompt cache included."
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "Every token the model wrote."
+          },
+          "cache_read_input_tokens": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The part of `input_tokens` the provider served from its prompt cache."
+          },
+          "cache_write_input_tokens": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "The part of `input_tokens` the provider wrote to its prompt cache. Providers that cache on their own report none."
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cache_read_input_tokens",
+          "cache_write_input_tokens"
         ]
       },
       "ToolCallId": {
@@ -13118,6 +13328,98 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{ws}/runs/{run}/attempts": {
+      "get": {
+        "operationId": "listRunAttempts",
+        "summary": "The requests a run sent its model, oldest first by turn and attempt, each with what the provider counted for its answer. Their usage sums to the run's. A malformed cursor, or one from another run, is `400 validation_failed`",
+        "security": [
+          {
+            "consoleSession": [],
+            "organization": []
+          },
+          {
+            "apiKey": []
+          }
+        ],
+        "x-zupflow-callers": [
+          "console",
+          "api_key"
+        ],
+        "parameters": [
+          {
+            "name": "ws",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            },
+            "description": "A malformed ID, or an ID of another type, answers 404 like a missing one."
+          },
+          {
+            "name": "run",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RunId"
+            },
+            "description": "A malformed ID, or an ID of another type, answers 404 like a missing one."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "description": "Page size, 1 to 100 (default 25); values outside are clamped, and a non-integer means the default.",
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta",
+                    "error"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelAttempt"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/Meta"
                     },
                     "error": {
                       "type": "null"

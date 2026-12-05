@@ -2175,10 +2175,10 @@ export const ChannelInboundEvent = z.looseObject({ type: z.string() });
 // Runs
 
 /**
- * The tokens a run's model read and wrote, as its provider counted them, and
- * the calls it sent. `input_tokens` is every token the model read, those
- * served from the provider's prompt cache and those written to it included,
- * whichever provider served the run; the two cache counts are parts of it.
+ * The tokens a model read and wrote, as its provider counted them.
+ * `input_tokens` is every token the model read, those served from the
+ * provider's prompt cache and those written to it included, whichever
+ * provider served the run; the two cache counts are parts of it.
  */
 const tokenFields = {
   input_tokens: z
@@ -2198,8 +2198,77 @@ const tokenFields = {
     ),
 };
 
-export const RunUsage = named("RunUsage", z.object({ ...tokenFields, tool_calls: z.number().int() }));
+/** What a provider counted for one answer. */
+export const TokenUsage = named("TokenUsage", z.object(tokenFields));
+export type TokenUsage = z.infer<typeof TokenUsage>;
+
+/**
+ * What a run took: the tokens of every answer its provider returned, summed,
+ * and the calls it sent.
+ *
+ * Every answer counts, whether or not it became a turn of the run: one that
+ * came back after the run was cancelled, or after it failed, was still
+ * answered, and is in these sums. A request that got no answer is in none of
+ * them, since nobody knows what it took; `attempts_without_usage` says how
+ * many of those the provider may have worked on. A run's requests, each with
+ * its own count, are `GET /v1/workspaces/{ws}/runs/{run}/attempts`.
+ */
+export const RunUsage = named(
+  "RunUsage",
+  z.object({
+    ...tokenFields,
+    tool_calls: z.number().int().describe("Calls sent to an app's server, a channel or the agent's memory."),
+    model_attempts: z.number().int().describe("Requests sent to the model, answered or not."),
+    attempts_without_usage: z
+      .number()
+      .int()
+      .describe(
+        "The requests among `model_attempts` that timed out or were abandoned with no answer kept. The provider may have worked on them; their tokens are in no count here.",
+      ),
+  }),
+);
 export type RunUsage = z.infer<typeof RunUsage>;
+
+/**
+ * Where a request to the model stands. `prepared`: sent, or about to be, and
+ * nothing came of it yet. `answered`: the provider answered, and its tokens
+ * are counted. `abandoned`: the run moved on with no answer from it (its
+ * worker stopped, or the run ended first). `unanswered`: the provider gave no
+ * answer (it was unavailable, or took too long).
+ */
+export const ModelAttemptState = z.enum(["prepared", "answered", "abandoned", "unanswered"]);
+export type ModelAttemptState = z.infer<typeof ModelAttemptState>;
+
+/**
+ * One request a run sent its model. A turn is asked again, as its next
+ * attempt, when the provider gives no answer or the worker asking stops, so a
+ * turn can have several; at most one of them is `committed`.
+ */
+export const ModelAttempt = named(
+  "ModelAttempt",
+  z.object({
+    run_id: idSchema("run"),
+    turn: z.number().int().describe("The turn it asks for, from 0."),
+    attempt: z.number().int().describe("Its place among the turn's requests, from 1."),
+    state: ModelAttemptState,
+    committed: z
+      .boolean()
+      .describe(
+        "Whether its answer became the run's turn. An `answered` attempt that isn't committed came back to a run that had moved on, or gave an answer no turn could be made of: its tokens are counted all the same.",
+      ),
+    timed_out: z.boolean().describe("`unanswered` because it was sent and no answer came in time."),
+    /** The provider's model ID the run calls. */
+    model: z.string(),
+    /** The organization's model; `null` only from a server that doesn't hold organizations' models yet. */
+    model_id: idSchema("model").nullable(),
+    /** What the provider counted for its answer; `null` without one. */
+    usage: TokenUsage.nullable(),
+    created_at: instant,
+    /** When it was answered, abandoned or given up on; `null` while the request is out. */
+    finished_at: instant.nullable(),
+  }),
+);
+export type ModelAttempt = z.infer<typeof ModelAttempt>;
 
 /**
  * Why a run failed, by stable `code`. Among them: `empty_output`, a channel
@@ -2376,6 +2445,23 @@ export const RunEvent = named(
         connection_id: idSchema("model_connection").nullable(),
       }),
     ),
+    runEvent(
+      "model.answered",
+      z.object({
+        turn: z.number().int(),
+        attempt: z.number().int(),
+        /** The provider's model ID that answered. */
+        model: z.string(),
+        /** What the provider counted for this answer alone. */
+        usage: TokenUsage,
+        /**
+         * Whether the answer became the run's turn. `false` for one that came
+         * back to a run that had moved on, which can follow the event that
+         * ended the run.
+         */
+        committed: z.boolean(),
+      }),
+    ),
     runEvent("message.assistant", z.object({ text: z.string() })),
     runEvent(
       "channel_messages.received",
@@ -2401,8 +2487,8 @@ export const RunEvent = named(
     ),
     runEvent("run.stayed_silent", z.object({ reason: z.string() })),
     runEvent("run.completed", z.object({ usage: RunUsage })),
-    runEvent("run.failed", z.object({ error: RunError })),
-    runEvent("run.cancelled", z.object({ cancelled_by: z.string() })),
+    runEvent("run.failed", z.object({ error: RunError, usage: RunUsage })),
+    runEvent("run.cancelled", z.object({ cancelled_by: z.string(), usage: RunUsage })),
   ]),
 );
 export type RunEvent = z.infer<typeof RunEvent>;

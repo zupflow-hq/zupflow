@@ -334,6 +334,17 @@ fn about(operation: &Operation) -> (Level, About) {
                 ..About::default()
             },
         ),
+        // Tokens the provider counted for an answer no turn was made of:
+        // worth an operator's eye, as an abandoned attempt is.
+        Operation::RecordAnswer(answer) => (
+            Level::Warn,
+            About {
+                turn: Some(answer.turn),
+                attempt: Some(answer.attempt),
+                detail: Some("answer_counted_without_a_turn"),
+                ..About::default()
+            },
+        ),
         Operation::Park(park) => (
             Level::Info,
             About {

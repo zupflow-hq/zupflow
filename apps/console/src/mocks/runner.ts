@@ -282,9 +282,11 @@ function finish(db: Db, run: RunRow, at: string, error: RunError | null) {
   run.finished_at = at;
   run.plan = [];
   if (error) {
+    // A provider that didn't answer in time may have worked on the request all the same.
+    leaveUnanswered(run, at, error.code === "model_unavailable" ? "unanswered" : "abandoned");
     run.status = "failed";
     run.error = error;
-    pushEvent(db, run, at, "run.failed", { error });
+    pushEvent(db, run, at, "run.failed", { error, usage: { ...run.usage } });
   }
 }
 
@@ -314,18 +316,86 @@ function modelRefusal(db: Db, run: RunRow): RunError | null {
 }
 
 /**
- * One model turn that reads `fresh` tokens after everything the run's previous
- * turn read. The provider serves that prefix from its prompt cache; Claude
- * (through Anthropic, or OpenRouter) also reports what it writes to the cache,
- * where OpenAI and OpenRouter's other models cache on their own and report no
- * writes. `input_tokens` counts all of it.
+ * One request to the model, reading `fresh` tokens after everything the run's
+ * previous turn read. The provider serves that prefix from its prompt cache;
+ * Claude (through Anthropic, or OpenRouter) also reports what it writes to the
+ * cache, where OpenAI and OpenRouter's other models cache on their own and
+ * report no writes. Nothing is counted until its answer comes back
+ * (`answerTurn`): a request with no answer is in no sum.
  */
-function modelTurn(db: Db, run: RunRow, fresh: number): void {
+function modelTurn(db: Db, run: RunRow, at: string, fresh: number): void {
   const cached = run.prompt_tokens;
-  run.usage.input_tokens += cached + fresh;
-  run.usage.cache_read_input_tokens += cached;
-  if (writesCache(db, run)) run.usage.cache_write_input_tokens += fresh;
+  run.attempts.push({
+    turn: run.attempts.length,
+    attempt: 1,
+    state: "prepared",
+    committed: false,
+    timed_out: false,
+    usage: null,
+    created_at: at,
+    finished_at: null,
+    reads: { input: cached + fresh, cache_read: cached, cache_write: writesCache(db, run) ? fresh : 0 },
+  });
+  run.usage.model_attempts += 1;
   run.prompt_tokens = cached + fresh;
+}
+
+/** The request the run waits on an answer to, if one is out. */
+function openAttempt(run: RunRow) {
+  const last = run.attempts.at(-1);
+  return last?.state === "prepared" ? last : null;
+}
+
+/**
+ * The model's answer to the request that is out, writing `output` tokens: it
+ * becomes the run's turn, its tokens join the run's usage, and the timeline
+ * says what this answer alone took. A step the model takes with no request
+ * out (it was told a call was skipped) is a turn of its own, asked now.
+ */
+function answerTurn(db: Db, run: RunRow, at: string, output: number): void {
+  if (!openAttempt(run)) modelTurn(db, run, at, 150);
+  const attempt = openAttempt(run);
+  if (!attempt) return;
+  const usage = {
+    input_tokens: attempt.reads.input,
+    output_tokens: output,
+    cache_read_input_tokens: attempt.reads.cache_read,
+    cache_write_input_tokens: attempt.reads.cache_write,
+  };
+  attempt.state = "answered";
+  attempt.committed = true;
+  attempt.usage = usage;
+  attempt.finished_at = at;
+  run.usage.input_tokens += usage.input_tokens;
+  run.usage.output_tokens += usage.output_tokens;
+  run.usage.cache_read_input_tokens += usage.cache_read_input_tokens;
+  run.usage.cache_write_input_tokens += usage.cache_write_input_tokens;
+  pushEvent(db, run, at, "model.answered", {
+    turn: attempt.turn,
+    attempt: attempt.attempt,
+    model: run.model.provider_model_id,
+    usage,
+    committed: true,
+  });
+}
+
+/** The answer to the request that is out, when the model's next step is a call rather than words. */
+function answerWithCall(db: Db, run: RunRow, at: string): void {
+  if (openAttempt(run)) answerTurn(db, run, at, 24);
+}
+
+/**
+ * The request that is out, left without an answer as its run ends: abandoned,
+ * or unanswered once the provider took too long. Its tokens are in no count,
+ * and the run says one of its requests has none.
+ */
+function leaveUnanswered(run: RunRow, at: string, state: "abandoned" | "unanswered"): void {
+  const attempt = openAttempt(run);
+  if (!attempt) return;
+  attempt.state = state;
+  attempt.timed_out = state === "unanswered";
+  attempt.finished_at = at;
+  run.usage.attempts_without_usage += 1;
 }
 
 /** Whether the run's provider reports the tokens it writes to its prompt cache. */
@@ -359,16 +429,17 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         return "finished";
       }
       run.model.key_version = runRoute(db, run)?.connection.key_version ?? null;
-      modelTurn(db, run, 900 + Math.floor(rng() * 2600));
+      modelTurn(db, run, at, 900 + Math.floor(rng() * 2600));
       return "continue";
     }
 
     case "message":
+      answerTurn(db, run, at, 20 + Math.floor(rng() * 60));
       pushEvent(db, run, at, "message.assistant", { text: step.text });
-      run.usage.output_tokens += 20 + Math.floor(rng() * 60);
       return "continue";
 
     case "approval": {
+      answerWithCall(db, run, at);
       // Nobody is asked about a call whose installation went: it's refused.
       const gone = goneFor(db, run, step.call);
       if (gone) {
@@ -388,6 +459,7 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
     }
 
     case "tool_call": {
+      answerWithCall(db, run, at);
       const { result: _result, error: _error, ...ref } = step.call;
       pushEvent(db, run, at, "tool_call.started", ref);
       run.usage.tool_calls += 1;
@@ -412,11 +484,12 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         result,
         duration_ms: step.duration_ms,
       });
-      modelTurn(db, run, 200 + Math.floor(rng() * 1800));
+      modelTurn(db, run, at, 200 + Math.floor(rng() * 1800));
       return "continue";
     }
 
     case "memory_call": {
+      answerWithCall(db, run, at);
       const ref = memoryRef(step.call);
       const refuse = (error: RunError): StepOutcome => {
         pushEvent(db, run, at, "tool_call.failed", { ...ref, error, duration_ms: 0 });
@@ -448,7 +521,7 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
           duration_ms: step.duration_ms,
         });
       }
-      modelTurn(db, run, 100 + Math.floor(rng() * 400));
+      modelTurn(db, run, at, 100 + Math.floor(rng() * 400));
       return "continue";
     }
 
@@ -457,8 +530,8 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         step.parts.length > 0
           ? `Done — I ${sentence(step.parts.map((p) => p.text))}.${step.closing ? ` ${step.closing}` : ""}`
           : step.fallback;
+      answerTurn(db, run, at, 120 + Math.floor(rng() * 700));
       pushEvent(db, run, at, "message.assistant", { text });
-      run.usage.output_tokens += 120 + Math.floor(rng() * 700);
       run.output = text;
       run.status = "completed";
       run.finished_at = at;
@@ -643,8 +716,10 @@ export function resolveApproval(
 
 /** Cancel a non-terminal run. */
 export function cancelRun(db: Db, run: RunRow, cancelledBy: string, at: string) {
+  // The mock's model never answers a cancelled run: a request that was out is abandoned.
+  leaveUnanswered(run, at, "abandoned");
   run.status = "cancelled";
   run.finished_at = at;
   run.plan = [];
-  pushEvent(db, run, at, "run.cancelled", { cancelled_by: cancelledBy });
+  pushEvent(db, run, at, "run.cancelled", { cancelled_by: cancelledBy, usage: { ...run.usage } });
 }

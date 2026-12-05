@@ -52,7 +52,7 @@ import { advanceRun, enqueueRun, planRun, resolveApproval } from "./runner";
 import { appIn, drawShortId, issueShortId, timelineOf } from "./scope";
 import { listedFrom, recordListing } from "./tools";
 
-export const DB_SCHEMA = 32;
+export const DB_SCHEMA = 33;
 export const DEMO_USER_ID = "usr_031DCoVdPC4Z4DgUS9oR60" satisfies UserId;
 
 const MINUTE = 60_000;
@@ -1574,8 +1574,11 @@ function seedRuns(db: Db, rng: Rng, nowMs: number, specs: RunSeed[]) {
           cache_read_input_tokens: 0,
           cache_write_input_tokens: 0,
           tool_calls: 0,
+          model_attempts: 0,
+          attempts_without_usage: 0,
         },
         prompt_tokens: 0,
+        attempts: [],
         error: null,
         created_at: new Date(createdMs).toISOString(),
         started_at: null,

@@ -76,6 +76,7 @@ import type {
   MemoryType,
   MemoryTypeId,
   Model,
+  ModelAttempt,
   ModelConnection,
   ModelConnectionId,
   ModelConnectionListQuery,
@@ -382,6 +383,13 @@ export function createClient(transport: Transport) {
         get<RunEvent[]>(`${ws(workspaceId)}/runs/${enc(runId)}/events`, {
           after: afterSequence,
         }),
+      /**
+       * The requests the run sent its model, oldest first, each with what the
+       * provider counted for its answer, for a caller that accounts for a run
+       * request by request. Their usage sums to the run's.
+       */
+      attempts: (workspaceId: WorkspaceId, runId: RunId, query: PageQuery = {}) =>
+        getPage<ModelAttempt>(`${ws(workspaceId)}/runs/${enc(runId)}/attempts`, { ...query }),
       cancel: (workspaceId: WorkspaceId, runId: RunId, options?: PostOptions) =>
         post<Run>(`${ws(workspaceId)}/runs/${enc(runId)}/cancel`, undefined, options),
       /**

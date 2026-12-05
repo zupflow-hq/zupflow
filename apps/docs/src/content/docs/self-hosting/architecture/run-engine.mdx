@@ -83,6 +83,14 @@ A tool call is sent at most once. Before sending, the driver commits an `Authori
 
 A sweep every minute fails runs that were abandoned past their limits, so nothing waits forever.
 
+## Counting what the provider answered
+
+A model's answer usually becomes a turn: `CommitTurn` keeps its text, its calls and what the provider counted for it, in one transition. An answer can also come back to a run that moved on while the request was out: it was cancelled or failed, or the worker's lease lapsed and another worker took the run and asked again. No turn is made of such an answer, but the provider answered it, so the worker that holds it commits a `RecordAnswer` before it lets the run go: the tokens are kept on the attempt and added to the run's usage, and the timeline gets a `model.answered` event with `committed: false`.
+
+`RecordAnswer` is fenced by the attempt alone, as a sender's outcome is by its send claim. It needs no claim on the run and isn't stopped by a cancel, and the store refuses it unless the attempt was prepared with the same request digest and has no usage yet, so an answer is counted once. It changes nothing else: the run's status, its step, its owner and its job stay as they were.
+
+A request that got no answer keeps no tokens. Abandoned and timed-out attempts are counted in the run's `attempts_without_usage`, and logged, so what the provider may have counted without the run knowing is never silent.
+
 ## Deciding a call
 
 Before a call is sent, the driver reads the installation, the grant and the tool's pinned definition again, then asks for a decision:

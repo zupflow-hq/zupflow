@@ -17,13 +17,14 @@
 //! | Continuation | Plan |
 //! | --- | --- |
 //! | any, with the sender's outcome | `RecordOutcome`, fenced by the send claim, whatever the status |
+//! | any, with an answer to an attempt the run moved on from | `RecordAnswer`, fenced by the attempt, whatever the status: its tokens are counted, and no turn is made of it |
 //! | `Done` | idle; or `SettleUnknown` of a call still `started` whose send lease lapsed (its sender died), fenced by the send claim |
 //! | `AwaitApproval` | idle: waiting for a person |
 //! | any other, no claim held | `Claim` under a fresh claimant, or idle while another lease or a send claim is live |
 //! | a call failed for a reconnect | `Finish` failed |
 //! | a channel run whose session's memory is gone with the session | `Finish` failed |
 //! | `NeedModel` | `PrepareModel` (offering the tools frozen at the run's first attempt, [`frozen_offer`]) + call the model; `Finish` past the turn limit; `Yield` past the step budget |
-//! | `AwaitModel` with its answer | `CommitTurn`; `Finish` failed; `Yield` when the model is unavailable, `Finish` failed on the job's last attempt, or on a turn's second timeout |
+//! | `AwaitModel` with its answer | `CommitTurn`; `RecordAnswer` then `Finish` failed for an answer no turn can be made of; `Finish` failed; `Yield` when the model is unavailable, `Finish` failed on the job's last attempt, or on a turn's second timeout |
 //! | `AwaitModel` without one | `PrepareModel` of a new attempt, the old one abandoned |
 //! | `NeedCall` | `Park`, or `AuthorizeCall` refusing a call waiting for approval whose installation went away; `AuthorizeCall` (send or refuse) + send; `Yield` past the step budget |
 //! | `AwaitCall`, send lease live | `Yield` until it lapses (the store reads when, from its own records) |
@@ -50,9 +51,9 @@ use crate::runs::state::{
 };
 use crate::runs::transition::{
     Admit, Authorization, AuthorizeCall, Cancel, Claim, Closing, CommitTurn, FailAbandoned, Finish, Guards,
-    ModelAttemptRef, NewCall, Operation, OwnerGuard, Park, PrepareModel, RecordOutcome, RefuseWaiting, ResolveApproval,
-    RunEnding, SendGuard, SendLease, SendOutcome, SettleUnknown, Settlement, Steer, TransitionRequest, WentAway, Yield,
-    YieldReason,
+    ModelAttemptRef, NewCall, Operation, OwnerGuard, Park, PrepareModel, RecordAnswer, RecordOutcome, RefuseWaiting,
+    ResolveApproval, RunEnding, SendGuard, SendLease, SendOutcome, SettleUnknown, Settlement, Steer, TransitionRequest,
+    WentAway, Yield, YieldReason,
 };
 use crate::runs::{ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, NewRun, RunStatus, RunTrigger};
 use crate::time::Timestamp;
@@ -393,6 +394,19 @@ pub struct SendResult {
     pub outcome: SendOutcome,
 }
 
+/// A model's answer that came back to a run no longer waiting on it: the
+/// run was cancelled or finished meanwhile, or another worker took it over
+/// and asked again. No turn is made of it; what the provider counted for it
+/// is recorded with its attempt ([`RecordAnswer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateAnswer {
+    pub turn: u32,
+    pub attempt: u32,
+    /// The digest of the request this worker sent: the attempt's own.
+    pub request_digest: Sha256Digest,
+    pub usage: Usage,
+}
+
 /// What the driver knows besides the snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Facts {
@@ -438,6 +452,8 @@ pub struct Facts {
     pub steer: Option<Steer>,
     /// The sender's outcome.
     pub sent: Option<SendResult>,
+    /// An answer this worker holds to an attempt the run moved on from.
+    pub late_answer: Option<LateAnswer>,
     /// Whether the job this worker holds is on its last attempt: a model
     /// that gives no answer then fails the run, as it always has, instead of
     /// leaving it for the sweep.
@@ -463,6 +479,7 @@ impl Facts {
             invocation_id: None,
             steer: None,
             sent: None,
+            late_answer: None,
             last_attempt: false,
         }
     }
@@ -637,7 +654,8 @@ pub enum Idle {
     Busy { until: Timestamp },
     /// This worker's claim is gone: stop, write nothing.
     Lost,
-    /// The sender's outcome is already recorded.
+    /// The sender's outcome, or a late answer's usage, is already recorded
+    /// (or its attempt isn't one that keeps any): nothing to write.
     Recorded,
 }
 
@@ -738,6 +756,10 @@ pub fn advance(snapshot: &Snapshot, facts: &Facts) -> Result<Plan, AdvanceError>
     // owner or status: facts survive a cancel and a takeover.
     if let Some(sent) = &facts.sent {
         return record_outcome(snapshot, sent);
+    }
+    // So is a late answer's usage, by its attempt alone.
+    if let Some(answer) = &facts.late_answer {
+        return Ok(record_answer(snapshot, answer));
     }
     match control.continuation {
         Continuation::Done => return Ok(settle_lapsed(snapshot, facts.now)),
@@ -1400,6 +1422,36 @@ fn record_outcome(snapshot: &Snapshot, sent: &SendResult) -> Result<Plan, Advanc
     Ok(apply(snapshot, guards, operation, Io::Nothing))
 }
 
+/// Records what the provider counted for an answer no turn is made of, on
+/// its attempt, once: an attempt that has its usage, or that isn't the one
+/// this request was sent as, is left alone.
+fn record_answer(snapshot: &Snapshot, answer: &LateAnswer) -> Plan {
+    let keeps = snapshot
+        .model_attempt(answer.turn, answer.attempt)
+        .is_some_and(|recorded| {
+            recorded.usage.is_none()
+                && recorded.request_digest == answer.request_digest
+                && matches!(
+                    recorded.state,
+                    ModelAttemptState::Prepared | ModelAttemptState::Abandoned
+                )
+        });
+    if !keeps {
+        return Plan::Idle(Idle::Recorded);
+    }
+    apply(
+        snapshot,
+        Guards::default(),
+        Operation::RecordAnswer(RecordAnswer {
+            turn: answer.turn,
+            attempt: answer.attempt,
+            request_digest: answer.request_digest,
+            usage: answer.usage,
+        }),
+        Io::Nothing,
+    )
+}
+
 /// A claimed worker's steps.
 struct Worker<'a> {
     snapshot: &'a Snapshot,
@@ -1724,6 +1776,19 @@ impl Worker<'_> {
             ModelResult::Answered(completion) => completion,
         };
         if validate_completion(&request.as_turn(), completion).is_err() {
+            // The provider answered, and counted it: its tokens are kept
+            // with the attempt before the run fails.
+            if prepared.usage.is_none() {
+                return Ok(record_answer(
+                    self.snapshot,
+                    &LateAnswer {
+                        turn,
+                        attempt,
+                        request_digest: prepared.request_digest,
+                        usage: Usage::from(completion.usage),
+                    },
+                ));
+            }
             return Ok(self.fail(
                 MODEL_FAILED,
                 "The model provider couldn't answer this run. Start it again.",

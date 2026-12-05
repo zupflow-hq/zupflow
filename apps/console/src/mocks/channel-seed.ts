@@ -312,6 +312,14 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     cache_read_input_tokens: read,
     cache_write_input_tokens: write,
     tool_calls: calls,
+    model_attempts: 1,
+    attempts_without_usage: 0,
+  });
+  const tokensOf = (of: RunUsage) => ({
+    input_tokens: of.input_tokens,
+    output_tokens: of.output_tokens,
+    cache_read_input_tokens: of.cache_read_input_tokens,
+    cache_write_input_tokens: of.cache_write_input_tokens,
   });
   const ref = (call: ToolCallId, tool: string) => ({
     call_id: call,
@@ -356,7 +364,31 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     finished_at: at(finishedAgoMs),
     model: { ...model, key_version: 1 },
     prompt_tokens: runUsage.input_tokens,
+    // One request, whose answer is the run's whole usage.
+    attempts: [
+      {
+        turn: 0,
+        attempt: 1,
+        state: "answered",
+        committed: true,
+        timed_out: false,
+        usage: tokensOf(runUsage),
+        created_at: at(agoMs - 600),
+        finished_at: at(finishedAgoMs),
+        reads: {
+          input: runUsage.input_tokens,
+          cache_read: runUsage.cache_read_input_tokens,
+          cache_write: runUsage.cache_write_input_tokens,
+        },
+      },
+    ],
     plan: [],
+  });
+  /** The run's one answer, as its timeline shows it just before the run ends. */
+  const answered = (row: RunRow, agoMs: number) => ({
+    agoMs,
+    type: "model.answered" as const,
+    data: { turn: 0, attempt: 1, model: model.provider_model_id, usage: tokensOf(row.usage), committed: true },
   });
 
   const timeline = (row: RunRow, events: { agoMs: number; type: RunEventType; data: unknown }[]) => {
@@ -428,6 +460,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
       type: "tool_call.completed",
       data: { ...ref(reply, "reply"), result: { message: m.answer.id }, duration_ms: 1_000 },
     },
+    answered(mention, 49 * MINUTE - 100),
     { agoMs: 49 * MINUTE - 200, type: "message.assistant", data: { text: m.answer.text } },
     { agoMs: 49 * MINUTE - 500, type: "run.completed", data: { usage: mention.usage } },
   ]);
@@ -450,6 +483,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     { agoMs: 40 * MINUTE - 1_000, type: "run.queued", data: {} },
     received("started", support, [m.thanks], 40 * MINUTE - 1_000),
     started(40 * MINUTE - 1_600),
+    answered(followUp, 40 * MINUTE - 4_900),
     { agoMs: 40 * MINUTE - 5_000, type: "run.stayed_silent", data: { reason: silentReason } },
     { agoMs: 40 * MINUTE - 6_000, type: "run.completed", data: { usage: followUp.usage } },
   ]);
@@ -471,6 +505,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     started(3 * HOUR - 1_600),
     { agoMs: 3 * HOUR - 12_000, type: "message.assistant", data: { text: "Checking the board for this week." } },
     received("steered", dm, [m.narrow], 3 * HOUR - 21_000),
+    answered(direct, 3 * HOUR - 49_900),
     { agoMs: 3 * HOUR - 50_000, type: "message.assistant", data: { text: m.boardAnswer.text } },
     { agoMs: 3 * HOUR - 52_000, type: "run.completed", data: { usage: direct.usage } },
   ]);

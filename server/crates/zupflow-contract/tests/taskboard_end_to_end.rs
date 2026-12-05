@@ -840,6 +840,7 @@ async fn connects_grants_and_runs_against_a_fake_mcp_app() {
         [
             "run.queued",
             "run.started",
+            "model.answered",
             "message.assistant",
             "tool_call.started",
             "tool_call.completed",
@@ -847,6 +848,7 @@ async fn connects_grants_and_runs_against_a_fake_mcp_app() {
             "approval.resolved",
             "tool_call.started",
             "tool_call.completed",
+            "model.answered",
             "message.assistant",
             "run.completed",
         ]

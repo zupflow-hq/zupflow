@@ -443,6 +443,10 @@ pub struct ModelAttempt {
     pub offer: Offer,
     /// Unanswered because it was sent and no answer came in time.
     pub timed_out: bool,
+    /// What the provider counted for its answer, once one was recorded:
+    /// with the turn it became, or on its own when the answer came back to a
+    /// run that had moved on. `None` without an answer.
+    pub usage: Option<Usage>,
 }
 
 /// One committed model answer.
@@ -530,6 +534,9 @@ pub struct Snapshot {
     pub calls: Vec<CallRecord>,
     /// Every model attempt, by turn and attempt.
     pub model_attempts: Vec<ModelAttempt>,
+    /// The tokens of every answer recorded so far, summed: what the run's
+    /// token limits are compared with.
+    pub usage: Usage,
     /// A channel run's session; `None` for any other run.
     pub session: Option<SessionContext>,
     /// The reason a channel run gave `stay_silent`, once it did: it ends

@@ -88,6 +88,8 @@ const run: Run = {
     cache_read_input_tokens: 600,
     cache_write_input_tokens: 150,
     tool_calls: 1,
+    model_attempts: 1,
+    attempts_without_usage: 0,
   },
   error: null,
   created_at: at(1),

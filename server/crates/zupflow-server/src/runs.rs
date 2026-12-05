@@ -41,8 +41,8 @@ use zupflow_core::runs::state::{RequestId, Snapshot};
 use zupflow_core::runs::store::{Applied, Receipt, StoreError};
 use zupflow_core::runs::transition::TransitionRequest;
 use zupflow_core::runs::{
-    ApprovalDecision, Failure as RunFailure, MAX_INPUT, MemoryMode, NewRun, OrganizationRun, OrganizationRunFilter,
-    Page, Run, RunEvent, RunFilter, RunStatus, RunTrigger, RunUsage, day_of,
+    ApprovalDecision, AttemptRecord, Failure as RunFailure, MAX_INPUT, MemoryMode, NewRun, OrganizationRun,
+    OrganizationRunFilter, Page, Run, RunEvent, RunFilter, RunStatus, RunTrigger, RunUsage, day_of,
 };
 use zupflow_core::time::Timestamp;
 
@@ -60,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/workspaces/{ws}/runs", get(list_runs))
         .route("/v1/workspaces/{ws}/runs/{run}", get(get_run))
         .route("/v1/workspaces/{ws}/runs/{run}/events", get(list_run_events))
+        .route("/v1/workspaces/{ws}/runs/{run}/attempts", get(list_run_attempts))
         .route("/v1/workspaces/{ws}/runs/{run}/cancel", post(cancel_run))
         .route("/v1/workspaces/{ws}/runs/{run}/approvals", post(resolve_approval))
 }
@@ -583,6 +584,65 @@ async fn list_run_events(
         StatusCode::OK,
         events.into_iter().map(event_view).collect::<Vec<_>>(),
     ))
+}
+
+/// The contract's `ModelAttempt`.
+#[derive(Serialize)]
+struct AttemptView {
+    run_id: RunId,
+    turn: u32,
+    attempt: u32,
+    state: &'static str,
+    committed: bool,
+    timed_out: bool,
+    model: String,
+    model_id: Option<zupflow_core::ids::ModelId>,
+    usage: Option<zupflow_core::runs::state::Usage>,
+    created_at: Timestamp,
+    finished_at: Option<Timestamp>,
+}
+
+fn attempt_view(attempt: AttemptRecord) -> AttemptView {
+    AttemptView {
+        run_id: attempt.run_id,
+        turn: attempt.turn,
+        attempt: attempt.attempt,
+        state: attempt.state.as_str(),
+        committed: attempt.committed,
+        timed_out: attempt.timed_out,
+        model: attempt.model,
+        model_id: attempt.model_id,
+        usage: attempt.usage,
+        created_at: attempt.created_at,
+        finished_at: attempt.finished_at,
+    }
+}
+
+/// The requests a run sent its model, oldest first: every member and API
+/// key that reads the run reads them. The run is found in the caller's
+/// workspace first, so another workspace's answers `404` like a missing one.
+async fn list_run_attempts(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Path((ws, run)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, Failure> {
+    let access = WorkspaceAccess::resolve(&state, caller, &headers, &ws).await?;
+    let run = find(&state, &access, &run).await?;
+    let query = query(raw.as_deref())?;
+    let page = state
+        .runs
+        .list_attempts(
+            access.access.organization_id,
+            access.workspace.id,
+            run.id,
+            cursor(&query),
+            page_limit(&query),
+        )
+        .await
+        .map_err(run_failure)?;
+    Ok(paginated(page, attempt_view))
 }
 
 async fn start_run(

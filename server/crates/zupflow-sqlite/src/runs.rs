@@ -53,13 +53,14 @@ use zupflow_core::runs::state::{
 use zupflow_core::runs::store::{Applied, Durability, MODEL_RETRY_STEP, Receipt, RunStore, StoreError, run_job};
 use zupflow_core::runs::transition::{
     Admit, Authorization, AuthorizeCall, Cancel, Claim, Closing, CommitTurn, Conflict, FailAbandoned, Finish, Guards,
-    ModelAttemptRef, NewCall, Operation, Park, PrepareModel, RecordOutcome, RefuseWaiting, ResolveApproval, RunEnding,
-    SendLease, SendOutcome, SettleUnknown, TransitionId, TransitionRequest, Yield, YieldReason,
+    ModelAttemptRef, NewCall, Operation, Park, PrepareModel, RecordAnswer, RecordOutcome, RefuseWaiting,
+    ResolveApproval, RunEnding, SendLease, SendOutcome, SettleUnknown, TransitionId, TransitionRequest, Yield,
+    YieldReason,
 };
 use zupflow_core::runs::{
-    AgentActivity, ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, OrganizationRun,
-    OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter, RunStatus, RunTrigger, RunUsage,
-    TakenIn, UsageDay,
+    AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, Failure, MemoryMode,
+    OrganizationRun, OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter, RunStatus,
+    RunTrigger, RunUsage, TakenIn, UsageDay,
 };
 use zupflow_core::scope::Scope;
 use zupflow_core::time::{Clock, SystemClock, Timestamp};
@@ -67,6 +68,18 @@ use zupflow_core::webhooks::Announcement;
 
 use crate::Database;
 use crate::job_queue::insert_job_at;
+
+/// A run's requests to its model, counted beside its row (`runs r`): all of
+/// them, and those that timed out or were abandoned with no answer kept.
+macro_rules! attempt_counts {
+    () => {
+        "(SELECT count(*) FROM run_model_attempts m WHERE m.organization_id = r.organization_id \
+          AND m.workspace_id = r.workspace_id AND m.run_id = r.id) AS model_attempts, \
+         (SELECT count(*) FROM run_model_attempts m WHERE m.organization_id = r.organization_id \
+          AND m.workspace_id = r.workspace_id AND m.run_id = r.id AND m.input_tokens IS NULL \
+          AND (m.state = 'abandoned' OR m.timed_out = 1)) AS attempts_without_usage"
+    };
+}
 
 pub struct SqliteRunStore {
     database: Database,
@@ -214,13 +227,14 @@ async fn run_row(
     workspace_id: WorkspaceId,
     run_id: RunId,
 ) -> Result<Option<RunRow>, StoreError> {
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         "SELECT status, continuation, revision, owner_epoch, owner_claimant, lease_until, cancel_requested_at, \
          execution_version, job_id, agent_id, model, model_id, model_connection_id, instructions, input, memory, \
          memory_type_id, recall, recall_digest, input_tokens, output_tokens, cache_read_input_tokens, \
-         cache_write_input_tokens, tool_calls, silent_reason \
-         FROM runs WHERE organization_id = ? AND workspace_id = ? AND id = ?",
-    )
+         cache_write_input_tokens, tool_calls, silent_reason, ",
+        attempt_counts!(),
+        " FROM runs r WHERE organization_id = ? AND workspace_id = ? AND id = ?",
+    ))
     .bind(organization_id.uuid())
     .bind(workspace_id.uuid())
     .bind(run_id.uuid())
@@ -483,7 +497,8 @@ async fn load(
     }
 
     let model_attempts = sqlx::query(
-        "SELECT turn, attempt, state, request_digest, offer, timed_out FROM run_model_attempts \
+        "SELECT turn, attempt, state, request_digest, offer, timed_out, input_tokens, output_tokens, \
+         cache_read_input_tokens, cache_write_input_tokens FROM run_model_attempts \
          WHERE organization_id = ? AND workspace_id = ? AND run_id = ? ORDER BY turn, attempt",
     )
     .bind(scope.0)
@@ -503,6 +518,7 @@ async fn load(
             request_digest: digest(row, "request_digest")?.ok_or_else(|| corrupt("a request digest"))?,
             offer: serde_json::from_str::<Offer>(&offer).map_err(unreadable)?,
             timed_out: row.try_get::<i64, _>("timed_out").map_err(unreadable)? != 0,
+            usage: attempt_usage(row)?,
         })
     })
     .collect::<Result<Vec<_>, StoreError>>()?;
@@ -543,6 +559,12 @@ async fn load(
             turns,
             calls,
             model_attempts,
+            usage: Usage {
+                input_tokens: row.usage.input_tokens,
+                output_tokens: row.usage.output_tokens,
+                cache_read_input_tokens: row.usage.cache_read_input_tokens,
+                cache_write_input_tokens: row.usage.cache_write_input_tokens,
+            },
             session,
             silent_reason: row.silent_reason,
         },
@@ -668,6 +690,14 @@ fn check_required(guards: &Guards, operation: &Operation) -> Result<(), StoreErr
             Ok(())
         }
         Operation::ResolveApproval(_) | Operation::Cancel(_) => Ok(()),
+        // Whoever asked the model holds its answer, whatever became of its
+        // claim: the attempt alone fences it.
+        Operation::RecordAnswer(_) => {
+            if guards.owner.is_some() || guards.send.is_some() {
+                return Err(refused("an answer's usage guarded by a claim"));
+            }
+            Ok(())
+        }
         // The job holds no claim on the run, and no send claim.
         Operation::RefuseWaiting(_) => {
             if guards.owner.is_some() || guards.send.is_some() {
@@ -728,6 +758,8 @@ struct RowChange {
     add_tool_calls: u64,
     /// Why the run stays silent, once a turn says so.
     silent: Option<String>,
+    /// Who cancelled it, as the timeline names them.
+    cancelled_by: Option<String>,
 }
 
 /// One transition's writes, on its transaction.
@@ -952,6 +984,9 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Moves a model attempt from one state to another, with what the
+    /// provider counted for its answer when it's given; tokens the attempt
+    /// already holds are kept.
     async fn set_model_attempt(
         &mut self,
         turn: u32,
@@ -963,8 +998,10 @@ impl Writer<'_> {
         let (org, ws, run) = self.scope();
         let count = |of: fn(&Usage) -> u64| tokens.as_ref().map(|usage| int(of(usage))).transpose();
         let changed = sqlx::query(
-            "UPDATE run_model_attempts SET state = ?, input_tokens = ?, output_tokens = ?, \
-             cache_read_input_tokens = ?, cache_write_input_tokens = ?, updated_at = ? \
+            "UPDATE run_model_attempts SET state = ?, input_tokens = coalesce(?, input_tokens), \
+             output_tokens = coalesce(?, output_tokens), \
+             cache_read_input_tokens = coalesce(?, cache_read_input_tokens), \
+             cache_write_input_tokens = coalesce(?, cache_write_input_tokens), updated_at = ? \
              WHERE organization_id = ? AND workspace_id = ? AND run_id = ? AND turn = ? AND attempt = ? AND state = ?",
         )
         .bind(model_attempt_state(to))
@@ -1638,6 +1675,12 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             for call in calls {
                 bound_by_offer(snapshot, &prepared.offer, call)?;
             }
+            // An answer is counted once: one already kept with its attempt
+            // must be this one.
+            if prepared.usage.is_some_and(|kept| kept != *usage) {
+                return Err(refused("an answer with other usage than its attempt keeps"));
+            }
+            let counted = prepared.usage.is_some();
             writer
                 .set_model_attempt(
                     *turn,
@@ -1668,6 +1711,16 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             .execute(&mut *writer.connection)
             .await
             .map_err(failed("commit_turn"))?;
+            writer.event(
+                RunEventType::ModelAnswered,
+                json!({
+                    "turn": turn,
+                    "attempt": attempt,
+                    "model": snapshot.model,
+                    "usage": usage,
+                    "committed": true,
+                }),
+            );
             if let Some(text) = text.as_ref().filter(|text| !text.trim().is_empty()) {
                 writer.event(RunEventType::MessageAssistant, json!({ "text": text }));
             }
@@ -1679,7 +1732,7 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             }
             let row = RowChange {
                 ending: ending.clone(),
-                add_usage: *usage,
+                add_usage: if counted { Usage::default() } else { *usage },
                 silent: silent.clone(),
                 ..RowChange::default()
             };
@@ -1689,6 +1742,49 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
                 JobAction::Keep
             };
             Ok(Effects { row, job })
+        }
+        Operation::RecordAnswer(RecordAnswer {
+            turn,
+            attempt,
+            request_digest,
+            usage,
+        }) => {
+            let recorded = snapshot
+                .model_attempt(*turn, *attempt)
+                .ok_or(refused("usage for a model attempt that isn't recorded"))?;
+            if recorded.request_digest != *request_digest {
+                return Err(refused("usage for another request than the attempt's"));
+            }
+            if recorded.usage.is_some() {
+                return Err(refused("usage for a model attempt that has its own"));
+            }
+            if !matches!(
+                recorded.state,
+                ModelAttemptState::Prepared | ModelAttemptState::Abandoned
+            ) {
+                return Err(refused("usage for a model attempt that keeps none"));
+            }
+            // The attempt stays where it is: no turn is made of its answer.
+            writer
+                .set_model_attempt(*turn, *attempt, recorded.state, recorded.state, Some(*usage))
+                .await?;
+            writer.event(
+                RunEventType::ModelAnswered,
+                json!({
+                    "turn": turn,
+                    "attempt": attempt,
+                    "model": snapshot.model,
+                    "usage": usage,
+                    "committed": false,
+                }),
+            );
+            Ok(Effects {
+                row: RowChange {
+                    add_usage: *usage,
+                    ..RowChange::default()
+                },
+                job: JobAction::Keep,
+            })
         }
         Operation::Park(Park { call_id, decision }) => {
             let call = next_call(snapshot, *call_id)?;
@@ -2072,9 +2168,14 @@ async fn operate(writer: &mut Writer<'_>, loaded: &Loaded, request: &TransitionR
             let closing = (!closing.calls.is_empty()).then_some(closing);
             writer.abandon(snapshot, *abandons).await?;
             writer.close(snapshot, closing).await?;
-            writer.event(RunEventType::RunCancelled, json!({ "cancelled_by": actor.name() }));
             audit(writer, loaded.agent_id, actor.clone(), AuditAction::RunCancelled).await?;
-            Ok(Effects::job(ended(sending_until(snapshot, None))))
+            Ok(Effects {
+                row: RowChange {
+                    cancelled_by: Some(actor.name().to_owned()),
+                    ..RowChange::default()
+                },
+                job: ended(sending_until(snapshot, None)),
+            })
         }
         Operation::Yield(Yield { why }) => {
             let job = match *why {
@@ -2315,19 +2416,68 @@ fn run_usage(row: &SqliteRow) -> Result<RunUsage, StoreError> {
         cache_read_input_tokens: uint(row, "cache_read_input_tokens")?,
         cache_write_input_tokens: uint(row, "cache_write_input_tokens")?,
         tool_calls: uint(row, "tool_calls")?,
+        model_attempts: uint(row, "model_attempts")?,
+        attempts_without_usage: uint(row, "attempts_without_usage")?,
     })
+}
+
+/// The same two counts, read on `connection`: inside a transition, after
+/// its writes.
+async fn attempt_counts(
+    connection: &mut SqliteConnection,
+    organization_id: OrganizationId,
+    workspace_id: WorkspaceId,
+    run_id: RunId,
+) -> Result<(u64, u64), StoreError> {
+    let row = sqlx::query(
+        "SELECT count(*) AS model_attempts, \
+         coalesce(sum(input_tokens IS NULL AND (state = 'abandoned' OR timed_out = 1)), 0) AS attempts_without_usage \
+         FROM run_model_attempts WHERE organization_id = ? AND workspace_id = ? AND run_id = ?",
+    )
+    .bind(organization_id.uuid())
+    .bind(workspace_id.uuid())
+    .bind(run_id.uuid())
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(failed("attempt_counts"))?;
+    Ok((uint(&row, "model_attempts")?, uint(&row, "attempts_without_usage")?))
+}
+
+/// What the provider counted for a model attempt's answer, from its row;
+/// `None` without one. An attempt answered before the cache counts were
+/// kept has none of those.
+fn attempt_usage(row: &SqliteRow) -> Result<Option<Usage>, StoreError> {
+    let count = |column: &str| -> Result<Option<u64>, StoreError> {
+        row.try_get::<Option<i64>, _>(column)
+            .map_err(unreadable)?
+            .map(|value| u64::try_from(value).map_err(unreadable))
+            .transpose()
+    };
+    let (Some(input_tokens), Some(output_tokens)) = (count("input_tokens")?, count("output_tokens")?) else {
+        return Ok(None);
+    };
+    Ok(Some(Usage {
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens: count("cache_read_input_tokens")?.unwrap_or(0),
+        cache_write_input_tokens: count("cache_write_input_tokens")?.unwrap_or(0),
+    }))
 }
 
 /// A run's columns and its agent's name, from `runs r`.
 macro_rules! run_columns {
     () => {
-        "r.id, r.organization_id, r.workspace_id, r.agent_id, a.name AS agent_name, r.session_id, r.trigger, \
-         r.status, r.input, r.memory, r.output, r.input_tokens, r.output_tokens, r.cache_read_input_tokens, \
-         r.cache_write_input_tokens, r.tool_calls, r.error_code, r.error_message, \
-         r.created_at, r.started_at, r.finished_at, r.channel_connection_id, r.channel_conversation_id, \
-         r.channel_thread_key, r.channel_reason, r.silent_reason, \
-         (SELECT g.id FROM channel_messages g WHERE g.organization_id = r.organization_id \
-          AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id"
+        concat!(
+            "r.id, r.organization_id, r.workspace_id, r.agent_id, a.name AS agent_name, r.session_id, r.trigger, \
+             r.status, r.input, r.memory, r.output, r.input_tokens, r.output_tokens, r.cache_read_input_tokens, \
+             r.cache_write_input_tokens, r.tool_calls, ",
+            attempt_counts!(),
+            ", r.error_code, r.error_message, \
+             r.created_at, r.started_at, r.finished_at, r.channel_connection_id, r.channel_conversation_id, \
+             r.channel_thread_key, r.channel_reason, r.silent_reason, \
+             (SELECT g.id FROM channel_messages g WHERE g.organization_id = r.organization_id \
+              AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id"
+        )
     };
 }
 
@@ -2416,6 +2566,32 @@ impl Position {
         Some(Self {
             created_at: created_at.parse().ok()?,
             id: RunId::parse(id).ok()?.uuid(),
+        })
+    }
+}
+
+/// A position in a run's requests to its model: after this turn's attempt.
+/// A cursor names its run, and is refused for any other.
+struct AttemptPosition {
+    turn: u32,
+    attempt: u32,
+}
+
+impl AttemptPosition {
+    fn encode(&self, run_id: RunId) -> String {
+        URL_SAFE_NO_PAD.encode(format!("{run_id}\n{}\n{}", self.turn, self.attempt))
+    }
+
+    fn decode(cursor: &str, run_id: RunId) -> Option<Self> {
+        let raw = String::from_utf8(URL_SAFE_NO_PAD.decode(cursor).ok()?).ok()?;
+        let mut parts = raw.split('\n');
+        let (of, turn, attempt) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() || RunId::parse(of).ok()? != run_id {
+            return None;
+        }
+        Some(Self {
+            turn: turn.parse().ok()?,
+            attempt: attempt.parse().ok()?,
         })
     }
 }
@@ -2658,9 +2834,15 @@ impl SqliteRunStore {
         };
         let job_id = writer.job(loaded.job_id, effects.job).await?;
 
-        // The run.completed or run.failed event carries the run's totals.
+        // The event that ends the run carries its totals, with its requests
+        // to the model as this transition leaves them.
         let row = effects.row;
         let added = row.add_usage;
+        let (model_attempts, attempts_without_usage) = if row.ending.is_some() || row.cancelled_by.is_some() {
+            attempt_counts(writer.connection, organization_id, workspace_id, run_id).await?
+        } else {
+            (loaded.usage.model_attempts, loaded.usage.attempts_without_usage)
+        };
         let usage = RunUsage {
             input_tokens: loaded.usage.input_tokens.saturating_add(added.input_tokens),
             output_tokens: loaded.usage.output_tokens.saturating_add(added.output_tokens),
@@ -2673,6 +2855,8 @@ impl SqliteRunStore {
                 .cache_write_input_tokens
                 .saturating_add(added.cache_write_input_tokens),
             tool_calls: loaded.usage.tool_calls.saturating_add(row.add_tool_calls),
+            model_attempts,
+            attempts_without_usage,
         };
         let (output, error) = match &row.ending {
             Some(RunEnding::Completed { output }) => {
@@ -2680,11 +2864,17 @@ impl SqliteRunStore {
                 (Some(output.as_str()), None)
             }
             Some(RunEnding::Failed { error }) => {
-                writer.event(RunEventType::RunFailed, json!({ "error": error }));
+                writer.event(RunEventType::RunFailed, json!({ "error": error, "usage": usage }));
                 (None, Some(error))
             }
             None => (None, None),
         };
+        if let Some(cancelled_by) = &row.cancelled_by {
+            writer.event(
+                RunEventType::RunCancelled,
+                json!({ "cancelled_by": cancelled_by, "usage": usage }),
+            );
+        }
         if row.ending.is_some()
             != (status.is_terminal() && !control.status.is_terminal() && !matches!(operation, Operation::Cancel(_)))
         {
@@ -2986,6 +3176,110 @@ impl RunStore for SqliteRunStore {
         .map_err(failed("list_events"))?;
         transaction.commit().await.map_err(failed("list_events"))?;
         rows.iter().map(event_from).collect()
+    }
+
+    async fn list_attempts(
+        &self,
+        organization_id: OrganizationId,
+        workspace_id: WorkspaceId,
+        run_id: RunId,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Page<AttemptRecord>, StoreError> {
+        let after = cursor
+            .map(|cursor| AttemptPosition::decode(cursor, run_id).ok_or(StoreError::InvalidCursor))
+            .transpose()?;
+        let limit = limit.clamp(1, zupflow_core::runs::MAX_PAGE);
+        let mut transaction = self.database.pool().begin().await.map_err(failed("list_attempts"))?;
+        // The run's model, as it was admitted: every attempt of it calls that one.
+        let run: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT model, model_id FROM runs WHERE organization_id = ? AND workspace_id = ? AND id = ?",
+        )
+        .bind(organization_id.uuid())
+        .bind(workspace_id.uuid())
+        .bind(run_id.uuid())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(failed("list_attempts"))?;
+        let Some((model, model_id)) = run else {
+            return Err(StoreError::NotFound);
+        };
+        let total: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM run_model_attempts WHERE organization_id = ? AND workspace_id = ? AND run_id = ?",
+        )
+        .bind(organization_id.uuid())
+        .bind(workspace_id.uuid())
+        .bind(run_id.uuid())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(failed("list_attempts"))?;
+        let (after_turn, after_attempt) =
+            after.map_or((-1, 0), |after| (i64::from(after.turn), i64::from(after.attempt)));
+        let rows = sqlx::query(
+            "SELECT turn, attempt, state, timed_out, input_tokens, output_tokens, cache_read_input_tokens, \
+             cache_write_input_tokens, created_at, updated_at FROM run_model_attempts \
+             WHERE organization_id = ? AND workspace_id = ? AND run_id = ? \
+             AND (turn > ? OR (turn = ? AND attempt > ?)) ORDER BY turn, attempt LIMIT ?",
+        )
+        .bind(organization_id.uuid())
+        .bind(workspace_id.uuid())
+        .bind(run_id.uuid())
+        .bind(after_turn)
+        .bind(after_turn)
+        .bind(after_attempt)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(failed("list_attempts"))?;
+        transaction.commit().await.map_err(failed("list_attempts"))?;
+        let mut items = rows
+            .iter()
+            .map(|row| {
+                let state: String = row.try_get("state").map_err(unreadable)?;
+                let state = parse_model_attempt_state(&state).ok_or_else(|| corrupt("a model attempt state"))?;
+                let usage = attempt_usage(row)?;
+                Ok(AttemptRecord {
+                    run_id,
+                    turn: small(row, "turn")?,
+                    attempt: small(row, "attempt")?,
+                    // The provider answered wherever its tokens are kept,
+                    // whether or not a turn was made of the answer.
+                    state: match (state, usage.is_some()) {
+                        (_, true) => AttemptState::Answered,
+                        (ModelAttemptState::Prepared, false) => AttemptState::Prepared,
+                        (ModelAttemptState::Unanswered, false) => AttemptState::Unanswered,
+                        (ModelAttemptState::Abandoned | ModelAttemptState::Answered, false) => AttemptState::Abandoned,
+                    },
+                    committed: state == ModelAttemptState::Answered,
+                    timed_out: row.try_get::<i64, _>("timed_out").map_err(unreadable)? != 0,
+                    model: model.clone(),
+                    model_id: model_id.map(ModelId::from_uuid),
+                    usage,
+                    created_at: Timestamp::from_millis(row.try_get("created_at").map_err(unreadable)?),
+                    finished_at: (state != ModelAttemptState::Prepared || usage.is_some())
+                        .then(|| instant(row, "updated_at"))
+                        .transpose()?
+                        .flatten(),
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let next_cursor = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|last| {
+                AttemptPosition {
+                    turn: last.turn,
+                    attempt: last.attempt,
+                }
+                .encode(run_id)
+            })
+        } else {
+            None
+        };
+        Ok(Page {
+            items,
+            next_cursor,
+            total: u64::try_from(total).map_err(unreadable)?,
+        })
     }
 
     async fn agent_activity(
@@ -3669,7 +3963,8 @@ mod tests {
             completed.data["usage"],
             serde_json::json!({
                 "input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 0,
-                "cache_write_input_tokens": 0, "tool_calls": 1,
+                "cache_write_input_tokens": 0, "tool_calls": 1, "model_attempts": 0,
+                "attempts_without_usage": 0,
             }),
             "its counts kept, the new ones none"
         );
@@ -3690,5 +3985,261 @@ mod tests {
         );
         assert_eq!(saved["data"]["status"], "cancelled", "the rest of it kept");
         assert_eq!(bodies[1], None, "a body without a run is left alone");
+    }
+
+    /// A database with runs from before migration 0043: their attempts are
+    /// kept as they were, their ending events read as the contract's do
+    /// now, and an attempt abandoned before it can keep an answer's usage
+    /// after.
+    #[tokio::test]
+    async fn keeps_attempts_and_endings_from_before_migration_0043() {
+        use std::str::FromStr;
+
+        use sqlx::sqlite::SqliteConnectOptions;
+        use zupflow_core::runs::AttemptState;
+
+        use crate::schema::TemporaryDirectory;
+
+        let directory = TemporaryDirectory::new();
+        let earlier = directory.0.join("migrations");
+        std::fs::create_dir(&earlier).unwrap();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.as_str() < "0043" {
+                std::fs::copy(&path, earlier.join(&name)).unwrap();
+            }
+        }
+        let options = SqliteConnectOptions::from_str("sqlite:")
+            .unwrap()
+            .filename(directory.file())
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate::Migrator::new(earlier.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        let (org, ws) = (Uuid::now_v7(), Uuid::now_v7());
+        let (completed, failed, cancelled) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let digest = Sha256Digest::of(b"a request").to_string();
+        for statement in [
+            "INSERT INTO organizations (id, name, slug, created_at) VALUES (?1, 'Org', 'org', 0)",
+            "INSERT INTO workspaces (id, organization_id, environment, name, slug, created_at) \
+             VALUES (?2, ?1, 'sandbox', 'W', 'w', 0)",
+        ] {
+            sqlx::query(statement).bind(org).bind(ws).execute(&pool).await.unwrap();
+        }
+        // Three finished runs: one that asked twice and completed, one that
+        // failed after its only request timed out, one cancelled with its
+        // request out.
+        for (run, status, tokens) in [
+            (completed, "completed", (30, 7, 12, 6)),
+            (failed, "failed", (0, 0, 0, 0)),
+            (cancelled, "cancelled", (0, 0, 0, 0)),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (id, organization_id, workspace_id, agent_id, session_id, trigger, job_id, status, \
+                 input, model, instructions, input_tokens, output_tokens, cache_read_input_tokens, \
+                 cache_write_input_tokens, tool_calls, created_at, started_at, finished_at, execution_version, \
+                 revision, continuation, memory, output, error_code, error_message) \
+                 VALUES (?3, ?1, ?2, ?3, ?3, 'api', ?3, ?4, 'hi', 'm', '', ?5, ?6, ?7, ?8, 0, 0, 0, 5, 1, 9, \
+                 '{\"v\":1,\"step\":\"done\"}', 'agent', \
+                 CASE ?4 WHEN 'completed' THEN 'Done.' END, CASE ?4 WHEN 'failed' THEN 'model_unavailable' END, \
+                 CASE ?4 WHEN 'failed' THEN 'No answer.' END)",
+            )
+            .bind(org)
+            .bind(ws)
+            .bind(run)
+            .bind(status)
+            .bind(tokens.0)
+            .bind(tokens.1)
+            .bind(tokens.2)
+            .bind(tokens.3)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("a {status} run: {error}"));
+        }
+        let attempt = "INSERT INTO run_model_attempts (id, organization_id, workspace_id, run_id, turn, attempt, \
+             state, request_digest, offer, input_tokens, output_tokens, cache_read_input_tokens, \
+             cache_write_input_tokens, key_version, timed_out, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 1, ?, 1, 2)";
+        type Tokens = Option<(i64, i64, Option<(i64, i64)>)>;
+        let attempts: [(Uuid, i64, i64, &str, Tokens, i64); 4] = [
+            // Answered before the cache counts were kept, then with them.
+            (completed, 0, 1, "answered", Some((10, 3, None)), 0),
+            (completed, 1, 1, "answered", Some((20, 4, Some((12, 6)))), 0),
+            (failed, 0, 1, "unanswered", None, 1),
+            (cancelled, 0, 1, "abandoned", None, 0),
+        ];
+        for (run, turn, number, state, tokens, timed_out) in attempts {
+            sqlx::query(attempt)
+                .bind(Uuid::now_v7())
+                .bind(org)
+                .bind(ws)
+                .bind(run)
+                .bind(turn)
+                .bind(number)
+                .bind(state)
+                .bind(&digest)
+                .bind(tokens.map(|tokens| tokens.0))
+                .bind(tokens.map(|tokens| tokens.1))
+                .bind(tokens.and_then(|tokens| tokens.2).map(|cache| cache.0))
+                .bind(tokens.and_then(|tokens| tokens.2).map(|cache| cache.1))
+                .bind(timed_out)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|error| panic!("a {state} attempt: {error}"));
+        }
+        let old_usage = r#"{"input_tokens":30,"output_tokens":7,"cache_read_input_tokens":12,"cache_write_input_tokens":6,"tool_calls":0}"#;
+        for (run, kind, data) in [
+            (completed, "run.completed", format!(r#"{{"usage":{old_usage}}}"#)),
+            (
+                failed,
+                "run.failed",
+                r#"{"error":{"code":"model_unavailable","message":"No answer."}}"#.to_owned(),
+            ),
+            (cancelled, "run.cancelled", r#"{"cancelled_by":"Backend"}"#.to_owned()),
+        ] {
+            sqlx::query(
+                "INSERT INTO run_events (id, organization_id, workspace_id, run_id, sequence, type, data, created_at) \
+                 VALUES (?, ?, ?, ?, 1, ?, ?, 5)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(org)
+            .bind(ws)
+            .bind(run)
+            .bind(kind)
+            .bind(data)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("a {kind} event: {error}"));
+        }
+        // A transition of each run, to see the rebuilt table keeps them.
+        sqlx::query(
+            "INSERT INTO run_transitions (id, organization_id, workspace_id, run_id, transition_id, from_revision, \
+             to_revision, operation, request_digest, status, continuation, first_sequence, event_count, \
+             committed_at) VALUES (?, ?, ?, ?, ?, 8, 9, 'cancel', ?, 'cancelled', '{\"v\":1,\"step\":\"done\"}', 1, 1, 5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(ws)
+        .bind(cancelled)
+        .bind(Uuid::now_v7().as_bytes().to_vec())
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        // Upgrading runs migration 0043, and every later one.
+        let database = Database::open(&directory.file()).await.unwrap();
+        let store = SqliteRunStore::new(database.clone());
+        let (org, ws) = (OrganizationId::from_uuid(org), WorkspaceId::from_uuid(ws));
+        let run = |id: Uuid| RunId::from_uuid(id);
+        let counts = |usage: RunUsage| {
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.model_attempts,
+                usage.attempts_without_usage,
+            )
+        };
+        for (id, expected, kind) in [
+            (completed, (30, 7, 2, 0), RunEventType::RunCompleted),
+            // A request that timed out, or was abandoned, has no usage.
+            (failed, (0, 0, 1, 1), RunEventType::RunFailed),
+            (cancelled, (0, 0, 1, 1), RunEventType::RunCancelled),
+        ] {
+            let found = store.find_run(org, ws, run(id)).await.unwrap().unwrap();
+            assert_eq!(counts(found.usage), expected, "{kind:?}");
+            let events = store.list_events(org, ws, run(id), 0).await.unwrap();
+            let ending = events.iter().find(|event| event.kind == kind).unwrap();
+            assert!(is_run_usage(&ending.data["usage"]), "{}", ending.data);
+            assert_eq!(
+                ending.data["usage"],
+                serde_json::to_value(found.usage).unwrap(),
+                "a {kind:?} event carries its run's usage"
+            );
+        }
+        let failed_event = &store.list_events(org, ws, run(failed), 0).await.unwrap()[0];
+        assert_eq!(
+            failed_event.data["error"]["code"], "model_unavailable",
+            "the rest of it kept"
+        );
+        let listed = store.list_attempts(org, ws, run(completed), None, 10).await.unwrap();
+        assert_eq!(
+            listed
+                .items
+                .iter()
+                .map(|attempt| (attempt.turn, attempt.state, attempt.committed, attempt.usage))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    0,
+                    AttemptState::Answered,
+                    true,
+                    Some(Usage {
+                        input_tokens: 10,
+                        output_tokens: 3,
+                        cache_read_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    })
+                ),
+                (
+                    1,
+                    AttemptState::Answered,
+                    true,
+                    Some(Usage {
+                        input_tokens: 20,
+                        output_tokens: 4,
+                        cache_read_input_tokens: 12,
+                        cache_write_input_tokens: 6,
+                    })
+                ),
+            ]
+        );
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM run_transitions WHERE operation = 'cancel'")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(kept, 1, "its transitions kept");
+
+        // The cancelled run's answer comes back after the upgrade: its
+        // abandoned attempt keeps the usage, which the old check refused.
+        let snapshot = store.find_snapshot(org, ws, run(cancelled)).await.unwrap().unwrap();
+        let late = Usage {
+            input_tokens: 8,
+            output_tokens: 2,
+            cache_read_input_tokens: 0,
+            cache_write_input_tokens: 0,
+        };
+        let request = TransitionRequest::new(
+            org,
+            ws,
+            run(cancelled),
+            snapshot.control.revision,
+            Guards::default(),
+            Operation::RecordAnswer(RecordAnswer {
+                turn: 0,
+                attempt: 1,
+                request_digest: snapshot.model_attempts[0].request_digest,
+                usage: late,
+            }),
+        );
+        let Applied::Committed(receipt) = store.apply(org, ws, &request).await.unwrap() else {
+            panic!("a late answer is recorded");
+        };
+        assert_eq!(receipt.events[0].kind, RunEventType::ModelAnswered);
+        assert_eq!(receipt.status, RunStatus::Cancelled);
+        assert_eq!(counts(receipt.run.usage), (8, 2, 1, 0));
+        let listed = store.list_attempts(org, ws, run(cancelled), None, 10).await.unwrap();
+        assert_eq!(
+            (listed.items[0].state, listed.items[0].committed, listed.items[0].usage),
+            (AttemptState::Answered, false, Some(late))
+        );
     }
 }

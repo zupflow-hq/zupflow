@@ -47,6 +47,7 @@ import type {
   MemoryOrigin,
   MemoryTypeId,
   MemoryWrites,
+  ModelAttempt,
   ModelConnectionId,
   ModelConnectionStatus,
   ModelId,
@@ -439,9 +440,17 @@ export interface RunRow {
    * again, so its provider serves it from the prompt cache.
    */
   prompt_tokens: number;
+  /** Every request the run sent its model, in order: `usage` is the sum of their answers. */
+  attempts: ModelAttemptRow[];
   /** Remaining simulation steps for live runs. Empty once terminal. */
   plan: RunStep[];
 }
+
+/** One request to the model, as the API shows it, less its run and model (known from the run). */
+export type ModelAttemptRow = Omit<ModelAttempt, "run_id" | "model" | "model_id"> & {
+  /** What the request reads, until its answer says what it took: all of it, and the parts served from and written to the cache. */
+  reads: { input: number; cache_read: number; cache_write: number };
+};
 
 export interface RunChannelRow {
   connection_id: ChannelConnectionId;

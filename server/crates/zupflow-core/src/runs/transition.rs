@@ -288,6 +288,25 @@ pub struct CommitTurn {
     pub silent: Option<String>,
 }
 
+/// What the provider counted for an answer that never became a turn: it
+/// came back to a run that was cancelled or finished meanwhile, or that
+/// another worker had taken over, or it was one no turn can be made of. The
+/// provider answered, so its tokens are the run's all the same.
+///
+/// Fenced by the attempt alone, as a sender's outcome is by its send claim:
+/// whatever the run's status, whoever holds it. The store refuses it unless
+/// the attempt is recorded with this request digest and has no usage yet, so
+/// an answer is counted once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RecordAnswer {
+    pub turn: u32,
+    pub attempt: u32,
+    /// The digest the attempt was prepared with: only whoever sent that
+    /// request holds its answer.
+    pub request_digest: Sha256Digest,
+    pub usage: Usage,
+}
+
 /// Waiting for a person: `waiting_for_approval`, `approval.requested`,
 /// claim released.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -553,6 +572,9 @@ pub enum Operation {
     Claim(Claim),
     PrepareModel(PrepareModel),
     CommitTurn(CommitTurn),
+    /// Whoever asked the model, under no claim.
+    RecordAnswer(RecordAnswer),
+    /// A worker.
     Park(Park),
     /// An API key.
     ResolveApproval(ResolveApproval),
@@ -581,6 +603,7 @@ impl Operation {
             Self::Claim(_) => "claim",
             Self::PrepareModel(_) => "prepare_model",
             Self::CommitTurn(_) => "commit_turn",
+            Self::RecordAnswer(_) => "record_answer",
             Self::Park(_) => "park",
             Self::ResolveApproval(_) => "resolve_approval",
             Self::RefuseWaiting(_) => "refuse_waiting",
@@ -611,6 +634,7 @@ impl Operation {
             Self::FailAbandoned(_) => RunStatus::Failed,
             Self::Claim(_)
             | Self::PrepareModel(_)
+            | Self::RecordAnswer(_)
             | Self::AuthorizeCall(_)
             | Self::RecordOutcome(_)
             | Self::SettleUnknown(_)
@@ -637,7 +661,7 @@ impl Operation {
             Self::Yield(Yield {
                 why: YieldReason::ModelUnavailable { turn, .. },
             }) => Continuation::NeedModel { turn: *turn },
-            Self::Claim(_) | Self::Yield(_) => before,
+            Self::Claim(_) | Self::RecordAnswer(_) | Self::Yield(_) => before,
         }
     }
 }

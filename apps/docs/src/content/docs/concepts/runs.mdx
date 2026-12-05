@@ -47,14 +47,40 @@ const events = await zupflow.runs.events(workspaceId, run.id, lastSequence);
 | Event | When |
 | --- | --- |
 | `run.queued`, `run.started` | Admitted, then taken up with its model. |
+| `model.answered` | The model answered a request, with what the provider counted for that answer alone. |
 | `message.assistant` | The model said something. |
 | `tool_call.started`, `tool_call.completed`, `tool_call.failed` | A call was sent and answered. |
 | `approval.requested`, `approval.resolved` | A call waits for a decision, then gets one. |
-| `run.completed`, `run.failed`, `run.cancelled` | The run ended. |
+| `run.completed`, `run.failed`, `run.cancelled` | The run ended. Each carries the run's `usage`. |
 
 <RunTimeline />
 
 For anything you need to react to, prefer [webhooks](/concepts/webhooks/) over polling events.
+
+## Usage
+
+A run's `usage` is what it took: the tokens of every answer its model gave, summed, and the calls it sent.
+
+```ts
+const { usage } = await zupflow.runs.get(workspaceId, run.id);
+// { input_tokens, output_tokens, cache_read_input_tokens, cache_write_input_tokens,
+//   tool_calls, model_attempts, attempts_without_usage }
+```
+
+`input_tokens` is every token the model read; the two cache counts are parts of it, never added on top.
+
+**Every answer counts, on every ending.** A completed run, a failed one and a cancelled one all report their usage, on the run and in the event that ended it. An answer the provider returned is counted even when no turn was made of it: one that came back after the run was cancelled, or after another worker had taken the run over, was still answered. Such an answer shows up as a `model.answered` event with `committed: false`, and it can arrive after the event that ended the run, so read a finished run's usage again a moment later if you settle on it at once.
+
+**What can't be counted is named.** A request that got no answer has no tokens to report: the provider didn't answer in time, or the worker asking stopped. The provider may have worked on it all the same. `attempts_without_usage` says how many of a run's `model_attempts` ended that way, so you know when a run's usage may be short of what the provider counted.
+
+To see a run request by request, read its attempts:
+
+```ts
+const { items } = await zupflow.runs.attempts(workspaceId, run.id);
+// [{ turn: 0, attempt: 1, state: "answered", committed: true, model, usage, ... }]
+```
+
+Each attempt is one request to the model, with the provider's count for its answer. A turn is asked again, as its next attempt, when the provider gives no answer, so a turn can have several; at most one is `committed`. The attempts' usage sums to the run's. Use them when what a request costs depends on the request itself, such as a rate that changes with the size of the prompt.
 
 ## Approvals
 
