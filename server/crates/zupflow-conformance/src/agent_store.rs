@@ -77,6 +77,7 @@ async fn tenant(prepare: &Prepare) -> Tenant {
 
 fn new_agent(name: &str) -> NewAgent {
     NewAgent {
+        limits: zupflow_core::runs::RunLimits::default(),
         name: name.to_owned(),
         description: format!("{name}, described"),
         model_id: None,
@@ -169,6 +170,107 @@ pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     deletes_grants_with_their_agent_or_installation(&stores, &prepare).await;
     applies_an_agents_memory_in_order(&stores, &prepare).await;
     applies_two_memory_changes_at_once_one_after_the_other(&stores, &prepare).await;
+    keeps_an_agents_limits_as_set(&stores, &prepare).await;
+}
+
+/// An agent's limits are kept as they're set: with it from the start, or
+/// replaced whole by a change that sends them, and left alone by one that
+/// doesn't. Another agent's, or another workspace's, never change.
+async fn keeps_an_agents_limits_as_set(stores: &Stores<'_>, prepare: &Prepare) {
+    use zupflow_core::runs::RunLimits;
+
+    let t = tenant(prepare).await;
+    let (org, ws) = (t.organization_id, t.workspace);
+    let store = stores.agents;
+    let plain = create(stores, &t, "Unlimited").await;
+    assert_eq!(plain.limits, RunLimits::default(), "none unless set");
+    let from_the_start = RunLimits {
+        max_turns: Some(500),
+        max_output_tokens: Some(1),
+        max_uncached_input_tokens: None,
+        max_cache_read_input_tokens: Some(RunLimits::MAX_TOKENS),
+    };
+    let limited = store
+        .create_agent(
+            org,
+            ws,
+            AgentId::generate(),
+            &NewAgent {
+                limits: from_the_start,
+                ..new_agent("Limited")
+            },
+            &|_| by_suite_in(ws),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.limits, from_the_start);
+    assert_eq!(
+        store.find_agent(org, ws, limited.id).await.unwrap().unwrap().limits,
+        from_the_start
+    );
+    let change = |limits: Option<RunLimits>, name: Option<&str>| AgentChanges {
+        limits,
+        name: name.map(str::to_owned),
+        ..AgentChanges::default()
+    };
+    // A change that doesn't send them keeps them.
+    let renamed = store
+        .update_agent(org, ws, limited.id, &change(None, Some("Still limited")), &|_| {
+            by_suite_in(ws)
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.limits, from_the_start);
+    // Sent, they are replaced whole: a count left out is unset.
+    let turns_only = RunLimits {
+        max_turns: Some(3),
+        ..RunLimits::default()
+    };
+    let replaced = store
+        .update_agent(org, ws, limited.id, &change(Some(turns_only), None), &|_| {
+            by_suite_in(ws)
+        })
+        .await
+        .unwrap();
+    assert_eq!(replaced.limits, turns_only);
+    assert_eq!(replaced.name, "Still limited", "nothing else changed");
+    let listed = store.list_agents(org, ws).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|agent| (agent.id, agent.limits))
+            .collect::<std::collections::HashMap<_, _>>(),
+        [(plain.id, RunLimits::default()), (limited.id, turns_only)]
+            .into_iter()
+            .collect(),
+        "each agent's own, and no other's"
+    );
+    // Cleared, it sets none again.
+    let cleared = store
+        .update_agent(org, ws, limited.id, &change(Some(RunLimits::default()), None), &|_| {
+            by_suite_in(ws)
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared.limits, RunLimits::default());
+    // From another workspace, or another organization, the agent isn't
+    // there to limit.
+    let other = tenant(prepare).await;
+    for (other_org, other_ws) in [(org, t.sibling), (other.organization_id, other.workspace)] {
+        assert_eq!(
+            store
+                .update_agent(other_org, other_ws, plain.id, &change(Some(turns_only), None), &|_| {
+                    by_suite_in(other_ws)
+                })
+                .await,
+            Err(AgentError::AgentNotFound)
+        );
+    }
+    assert_eq!(
+        store.find_agent(org, ws, plain.id).await.unwrap().unwrap().limits,
+        RunLimits::default(),
+        "untouched"
+    );
 }
 
 async fn creates_reads_changes_and_deletes_agents(stores: &Stores<'_>, prepare: &Prepare) {
@@ -233,6 +335,7 @@ async fn creates_reads_changes_and_deletes_agents(stores: &Stores<'_>, prepare: 
             ws,
             beta.id,
             &AgentChanges {
+                limits: None,
                 name: Some("Gamma".to_owned()),
                 description: Some(String::new()),
                 model_id: Some(None),

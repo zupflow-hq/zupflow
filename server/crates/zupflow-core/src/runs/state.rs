@@ -25,7 +25,7 @@ use crate::models::{Message, TokenUsage};
 use crate::policy::{Decision, Verdict};
 use crate::runs::digest::Sha256Digest;
 use crate::runs::names::{Offer, ToolHost};
-use crate::runs::{ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, RunStatus};
+use crate::runs::{ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, RunLimits, RunStatus};
 use crate::time::Timestamp;
 
 /// The execution version new runs are created under. A worker advances only
@@ -537,6 +537,9 @@ pub struct Snapshot {
     /// The tokens of every answer recorded so far, summed: what the run's
     /// token limits are compared with.
     pub usage: Usage,
+    /// The limits the run was admitted with; a count it doesn't set follows
+    /// the worker's own ([`super::reducer::Limits`]).
+    pub limits: RunLimits,
     /// A channel run's session; `None` for any other run.
     pub session: Option<SessionContext>,
     /// The reason a channel run gave `stay_silent`, once it did: it ends

@@ -11,6 +11,7 @@ use super::*;
 use crate::ids::{AgentId, ModelConnectionId, ModelId, SessionId};
 use crate::model_store::{RouteState, RunModel};
 use crate::models::TokenUsage;
+use crate::runs::LimitField;
 use crate::runs::names::{Candidate, build_offer};
 use crate::runs::state::{CallAttempt, CommittedTurn, ModelAttempt, RequestId, RunControl};
 use crate::runs::transition::ModelAttemptRef;
@@ -132,6 +133,7 @@ fn arguments() -> Map<String, Value> {
 /// A run as `admit` leaves it.
 fn fresh() -> Snapshot {
     Snapshot {
+        limits: RunLimits::default(),
         usage: Usage::default(),
         organization_id: organization(),
         workspace_id: workspace(),
@@ -813,6 +815,252 @@ fn need_model_stops_at_the_turn_limit_and_yields_past_the_step_budget() {
         })
     );
     assert_eq!(guards(&plan), releases(1));
+}
+
+/// A run with one turn committed, a settled call in it, about to ask for
+/// its second, having taken `usage` so far.
+fn after_one_turn(usage: Usage) -> Snapshot {
+    let mut snapshot = with_calls(
+        Continuation::NeedModel { turn: 1 },
+        vec![record(1, 0, WORK_LIST, CallState::Completed)],
+    );
+    snapshot.usage = usage;
+    snapshot
+}
+
+#[test]
+fn a_run_stops_at_each_of_its_limits_before_the_next_request() {
+    // 100 read, 60 of it from the cache (so 40 outside it), 20 written.
+    let taken = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 60,
+        cache_write_input_tokens: 10,
+    };
+    let limited = |limits: RunLimits| {
+        let mut snapshot = after_one_turn(taken);
+        snapshot.limits = limits;
+        snapshot
+    };
+    // Under every limit, the run asks for its next turn.
+    let roomy = RunLimits {
+        max_turns: Some(2),
+        max_output_tokens: Some(21),
+        max_uncached_input_tokens: Some(41),
+        max_cache_read_input_tokens: Some(61),
+    };
+    let plan = planned(&limited(roomy), &claimed());
+    assert!(matches!(operation(&plan), Operation::PrepareModel(_)), "{plan:?}");
+    assert!(matches!(plan.io(), Io::CallModel(_)));
+    // At a limit, or past it, the run fails before the request, with the
+    // code of the count and a message that names it.
+    for (limits, code, says) in [
+        (
+            RunLimits {
+                max_turns: Some(1),
+                ..roomy
+            },
+            TOO_MANY_TURNS,
+            "took 1 turns",
+        ),
+        (
+            RunLimits {
+                max_output_tokens: Some(20),
+                ..roomy
+            },
+            TOKEN_LIMIT,
+            "wrote 20 tokens, reaching its limit of 20",
+        ),
+        (
+            RunLimits {
+                max_output_tokens: Some(5),
+                ..roomy
+            },
+            TOKEN_LIMIT,
+            "wrote 20 tokens, reaching its limit of 5",
+        ),
+        (
+            RunLimits {
+                max_uncached_input_tokens: Some(40),
+                ..roomy
+            },
+            TOKEN_LIMIT,
+            "read 40 tokens outside its provider's prompt cache, reaching its limit of 40",
+        ),
+        (
+            RunLimits {
+                max_cache_read_input_tokens: Some(60),
+                ..roomy
+            },
+            TOKEN_LIMIT,
+            "read 60 tokens from its provider's prompt cache, reaching its limit of 60",
+        ),
+    ] {
+        let plan = planned(&limited(limits), &claimed());
+        assert_eq!(failure_code(&plan), code, "{limits:?}");
+        assert_eq!(guards(&plan), releases(1));
+        assert_eq!(plan.io(), &Io::Nothing, "nothing is asked of the model");
+        let Operation::Finish(Finish {
+            ending: RunEnding::Failed { error },
+            ..
+        }) = operation(&plan)
+        else {
+            panic!("fails");
+        };
+        assert!(error.message.contains(says), "{}", error.message);
+    }
+    // The cache's reads are a count of their own: a run that reads nearly
+    // all its input from the cache is far from its limit outside it.
+    let cached = RunLimits {
+        max_uncached_input_tokens: Some(41),
+        max_cache_read_input_tokens: None,
+        ..RunLimits::default()
+    };
+    assert!(matches!(
+        operation(&planned(&limited(cached), &claimed())),
+        Operation::PrepareModel(_)
+    ));
+    // The first request is always made: nothing was taken before it.
+    let mut fresh_run = running(Continuation::NeedModel { turn: 0 });
+    fresh_run.limits = RunLimits {
+        max_turns: Some(1),
+        max_output_tokens: Some(1),
+        max_uncached_input_tokens: Some(1),
+        max_cache_read_input_tokens: Some(1),
+    };
+    assert!(matches!(
+        operation(&planned(&fresh_run, &claimed())),
+        Operation::PrepareModel(_)
+    ));
+}
+
+#[test]
+fn a_run_follows_the_limits_it_was_admitted_with_and_the_workers_for_the_rest() {
+    let taken = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: 60,
+        cache_write_input_tokens: 0,
+    };
+    // The worker's own limits are the deployment's defaults: a run that set
+    // none follows them, count by count.
+    let defaults = Limits {
+        max_turns: 1,
+        max_output_tokens: Some(20),
+        ..Limits::default()
+    };
+    let under = |limits: Limits| Facts { limits, ..claimed() };
+    let unset = after_one_turn(taken);
+    assert_eq!(failure_code(&planned(&unset, &under(defaults))), TOO_MANY_TURNS);
+    let turns_only = Limits {
+        max_turns: 5,
+        ..defaults
+    };
+    assert_eq!(failure_code(&planned(&unset, &under(turns_only))), TOKEN_LIMIT);
+    // What the run was admitted with stands, whatever the defaults are, and
+    // whatever its agent's limits have become since: only the snapshot is
+    // read.
+    let mut own = after_one_turn(taken);
+    own.limits = RunLimits {
+        max_turns: Some(3),
+        max_output_tokens: Some(1_000),
+        ..RunLimits::default()
+    };
+    assert!(matches!(
+        operation(&planned(&own, &under(defaults))),
+        Operation::PrepareModel(_)
+    ));
+    // Looser defaults don't loosen it either.
+    own.limits.max_output_tokens = Some(20);
+    let loose = Limits {
+        max_turns: 500,
+        max_output_tokens: None,
+        ..Limits::default()
+    };
+    assert_eq!(failure_code(&planned(&own, &under(loose))), TOKEN_LIMIT);
+    // A count the run didn't set follows the worker's.
+    let cache = Limits {
+        max_cache_read_input_tokens: Some(60),
+        ..loose
+    };
+    own.limits.max_output_tokens = None;
+    assert_eq!(failure_code(&planned(&own, &under(cache))), TOKEN_LIMIT);
+    assert_eq!(
+        cache.of(&own),
+        RunLimits {
+            max_turns: Some(3),
+            max_output_tokens: None,
+            max_uncached_input_tokens: None,
+            max_cache_read_input_tokens: Some(60),
+        }
+    );
+}
+
+#[test]
+fn a_runs_limits_are_only_ever_tightened() {
+    let agent = RunLimits {
+        max_turns: Some(10),
+        max_output_tokens: Some(1_000),
+        ..RunLimits::default()
+    };
+    // What a run may be started with at most: the agent's, and the
+    // deployment's where the agent sets none.
+    let most = agent.or(RunLimits {
+        max_turns: Some(40),
+        max_cache_read_input_tokens: Some(5_000),
+        ..RunLimits::default()
+    });
+    assert_eq!(
+        most,
+        RunLimits {
+            max_turns: Some(10),
+            max_output_tokens: Some(1_000),
+            max_uncached_input_tokens: None,
+            max_cache_read_input_tokens: Some(5_000),
+        }
+    );
+    let asked = RunLimits {
+        max_turns: Some(10),
+        max_output_tokens: Some(200),
+        max_uncached_input_tokens: Some(9_000_000),
+        max_cache_read_input_tokens: None,
+    };
+    // At the agent's, below it, and where nothing limits it: all kept. What
+    // the run doesn't ask for stays the agent's own, the deployment's
+    // default left for the worker to apply.
+    assert_eq!(
+        agent.tightened_by(asked, most),
+        Ok(RunLimits {
+            max_turns: Some(10),
+            max_output_tokens: Some(200),
+            max_uncached_input_tokens: Some(9_000_000),
+            max_cache_read_input_tokens: None,
+        })
+    );
+    assert_eq!(agent.tightened_by(RunLimits::default(), most), Ok(agent));
+    for (field, value, most_allowed) in [
+        (LimitField::MaxTurns, 11, 10),
+        (LimitField::MaxOutputTokens, 1_001, 1_000),
+        (LimitField::MaxCacheReadInputTokens, 5_001, 5_000),
+    ] {
+        let mut loosened = RunLimits::default();
+        loosened.set(field, Some(value));
+        assert_eq!(
+            agent.tightened_by(loosened, most),
+            Err((field, most_allowed)),
+            "{field:?}"
+        );
+    }
+    assert!(RunLimits::in_range(LimitField::MaxTurns, 1));
+    assert!(RunLimits::in_range(LimitField::MaxTurns, 500));
+    assert!(!RunLimits::in_range(LimitField::MaxTurns, 0));
+    assert!(!RunLimits::in_range(LimitField::MaxTurns, 501));
+    assert!(RunLimits::in_range(LimitField::MaxOutputTokens, RunLimits::MAX_TOKENS));
+    assert!(!RunLimits::in_range(
+        LimitField::MaxOutputTokens,
+        RunLimits::MAX_TOKENS + 1
+    ));
+    assert!(!RunLimits::in_range(LimitField::MaxCacheReadInputTokens, 0));
 }
 
 #[test]
@@ -2168,6 +2416,7 @@ fn a_call_that_needs_a_reconnect_fails_the_run_and_closes_the_rest() {
 #[test]
 fn admit_starts_every_run_the_same_way() {
     let run = NewRun {
+        limits: RunLimits::default(),
         agent_id: AgentId::from_uuid(Uuid::from_u128(20)),
         session_id: SessionId::from_uuid(Uuid::from_u128(21)),
         trigger: RunTrigger::Api,
@@ -2190,6 +2439,29 @@ fn admit_starts_every_run_the_same_way() {
     };
     assert_eq!(admitted.execution_version, EXECUTION_VERSION);
     assert_eq!(admitted.memory, MemoryMode::Off, "what the run was started with");
+    assert_eq!(admitted.limits, RunLimits::default());
+    // The limits it was started with are part of what is admitted, and of
+    // the request's digest; with none, the request is as it always was.
+    let limited = NewRun {
+        limits: RunLimits {
+            max_turns: Some(3),
+            max_output_tokens: Some(2_000),
+            ..RunLimits::default()
+        },
+        ..run.clone()
+    };
+    let with_limits = admit(organization(), workspace(), run_id(), &limited);
+    let Operation::Admit(admitted_limited) = with_limits.operation() else {
+        panic!("admits");
+    };
+    assert_eq!(admitted_limited.limits, limited.limits);
+    assert_ne!(with_limits.digest(), request.digest());
+    assert!(
+        !serde_json::to_string(request.operation())
+            .expect("serializes")
+            .contains("limits"),
+        "an admission without limits digests as before"
+    );
     assert_eq!(
         (admitted.model.as_str(), admitted.model_id, admitted.connection_id),
         ("model-a", model_id(), connection_id())

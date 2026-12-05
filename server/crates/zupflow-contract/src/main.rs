@@ -270,6 +270,7 @@ async fn serve(path: &str, serving: Serving) -> Result<(), String> {
     let public_url = format!("http://localhost:{port}");
     let state = AppState {
         clock: Arc::new(zupflow_core::time::SystemClock),
+        run_limits: zupflow_server::run_engine::limits(&zupflow_core::runs::RunLimits::default()),
         identity: Arc::new(PersonaIdentity {
             signed_out_as_owner: console.is_some(),
         }),
@@ -1002,6 +1003,7 @@ async fn reset(path: &str) -> Result<(), String> {
                 workspace,
                 AgentId::generate(),
                 &NewAgent {
+                    limits: zupflow_core::runs::RunLimits::default(),
                     name: name.to_owned(),
                     description: format!("{name}, for the contract suite."),
                     model_id: override_of(label)?,
@@ -1077,6 +1079,7 @@ async fn reset(path: &str) -> Result<(), String> {
             workspace,
             AgentId::generate(),
             &NewAgent {
+                limits: zupflow_core::runs::RunLimits::default(),
                 name: "Support concierge".to_owned(),
                 description: "Not granted any installations yet.".to_owned(),
                 model_id: Some(northwind_models.model(Environment::Production, "OpenAI", "gpt-5")?),
@@ -1124,6 +1127,7 @@ async fn reset(path: &str) -> Result<(), String> {
                 workspace,
                 AgentId::generate(),
                 &NewAgent {
+                    limits: zupflow_core::runs::RunLimits::default(),
                     name: "Release notes writer".to_owned(),
                     description: "Not on any channel yet.".to_owned(),
                     model_id: None,

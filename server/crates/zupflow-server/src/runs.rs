@@ -16,6 +16,12 @@
 //! decision races the run's worker on the run's revision: when the worker
 //! moves first, it's built again from the run as it is then.
 //!
+//! A run is started with its agent's limits on turns and tokens, held
+//! tighter by its own `limits` if it sends any, never looser (`422
+//! limit_above_agent`). It keeps them, as it keeps its model: a later
+//! change to the agent's reaches its next runs only. A count neither sets
+//! follows the deployment's default, and a run shows it as it is now.
+//!
 //! A run is started with its agent's memory (`memory: "agent"`, the
 //! default) or without it (`"off"`): no recall, and the same memory tools
 //! offered, every call to one refused. The run keeps what it was started
@@ -36,19 +42,20 @@ use zupflow_core::environment::Environment;
 use zupflow_core::error::ApiError;
 use zupflow_core::ids::{AgentId, OrganizationId, RunEventId, RunId, SessionId, ToolCallId, WorkspaceId};
 use zupflow_core::organizations::MemberRole;
-use zupflow_core::runs::reducer::{self, Approval, ControlError};
+use zupflow_core::runs::reducer::{self, Approval, ControlError, Limits};
 use zupflow_core::runs::state::{RequestId, Snapshot};
 use zupflow_core::runs::store::{Applied, Receipt, StoreError};
 use zupflow_core::runs::transition::TransitionRequest;
 use zupflow_core::runs::{
     ApprovalDecision, AttemptRecord, Failure as RunFailure, MAX_INPUT, MemoryMode, NewRun, OrganizationRun,
-    OrganizationRunFilter, Page, Run, RunEvent, RunFilter, RunStatus, RunTrigger, RunUsage, day_of,
+    OrganizationRunFilter, Page, Run, RunEvent, RunFilter, RunLimits, RunStatus, RunTrigger, RunUsage, day_of,
 };
 use zupflow_core::time::Timestamp;
 
 use crate::auth::{Access, Actor, AppState, Caller, WorkspaceAccess};
 use crate::http::{Failure, envelope, envelope_with_meta};
 use crate::input::{Body, Fields};
+use crate::run_limits::{self, SentLimits};
 use crate::run_observe;
 use crate::workspaces::{clamped_int, environment_mismatch, invalid_cursor};
 
@@ -88,13 +95,16 @@ struct RunView {
     input: String,
     output: Option<String>,
     usage: RunUsage,
+    /// What it may take: the limits it was admitted with, and the
+    /// deployment's defaults for the counts it doesn't set.
+    limits: RunLimits,
     error: Option<RunFailure>,
     created_at: Timestamp,
     started_at: Option<Timestamp>,
     finished_at: Option<Timestamp>,
 }
 
-fn run_view(run: Run) -> RunView {
+fn run_view(run: Run, defaults: &Limits) -> RunView {
     RunView {
         id: run.id,
         workspace_id: run.workspace_id,
@@ -108,6 +118,7 @@ fn run_view(run: Run) -> RunView {
         input: run.input,
         output: run.output,
         usage: run.usage,
+        limits: run.limits.or(run_limits::defaults(defaults)),
         error: run.error,
         created_at: run.created_at,
         started_at: run.started_at,
@@ -131,7 +142,7 @@ struct OrganizationRunView {
     workspace: WorkspaceRef,
 }
 
-fn organization_run_view(row: OrganizationRun) -> OrganizationRunView {
+fn organization_run_view(row: OrganizationRun, defaults: &Limits) -> OrganizationRunView {
     OrganizationRunView {
         workspace: WorkspaceRef {
             id: row.run.workspace_id,
@@ -139,7 +150,7 @@ fn organization_run_view(row: OrganizationRun) -> OrganizationRunView {
             slug: row.workspace_slug,
             environment: row.environment,
         },
-        run: run_view(row.run),
+        run: run_view(row.run, defaults),
     }
 }
 
@@ -368,7 +379,7 @@ async fn list_runs(
         )
         .await
         .map_err(run_failure)?;
-    Ok(paginated(page, run_view))
+    Ok(paginated(page, |run| run_view(run, &state.run_limits)))
 }
 
 async fn list_organization_runs(
@@ -413,7 +424,7 @@ async fn list_organization_runs(
         )
         .await
         .map_err(run_failure)?;
-    Ok(paginated(page, organization_run_view))
+    Ok(paginated(page, |run| organization_run_view(run, &state.run_limits)))
 }
 
 /// The contract's `UsageDay`.
@@ -539,7 +550,7 @@ async fn get_run(
 ) -> Result<Response, Failure> {
     let access = WorkspaceAccess::resolve(&state, caller, &headers, &ws).await?;
     let run = find(&state, &access, &run).await?;
-    Ok(envelope(StatusCode::OK, run_view(run)))
+    Ok(envelope(StatusCode::OK, run_view(run, &state.run_limits)))
 }
 
 /// `after`, as a number: events with a greater sequence. Missing or empty
@@ -710,7 +721,33 @@ async fn start_run(
     if memory.is_none() {
         fields.invalid("memory", "Choose agent or off.");
     }
+    // Limits for this run alone: an object, never `null`.
+    let asked = match run_limits::sent_limits(&body, &mut fields) {
+        SentLimits::Absent => RunLimits::default(),
+        SentLimits::Set(limits) => limits,
+        SentLimits::Null => {
+            fields.invalid("limits", "Send the limits as an object.");
+            RunLimits::default()
+        }
+    };
     fields.finish()?;
+    // The run's limits are its agent's now, held tighter by what it asks
+    // for, never looser: a count above the agent's (or, where the agent
+    // sets none, the deployment's default) is refused, naming it.
+    let most = agent.limits.or(run_limits::defaults(&state.run_limits));
+    let limits = agent.limits.tightened_by(asked, most).map_err(|(field, most)| {
+        Failure(ApiError {
+            fields: Some(BTreeMap::from([(
+                format!("limits.{}", field.as_str()),
+                format!("Use {most} or less: the most this agent's runs may take."),
+            )])),
+            ..ApiError::new(
+                422,
+                "limit_above_agent",
+                "A run's limits can be tighter than its agent's, never looser.",
+            )
+        })
+    })?;
     let (Some(input), Some(memory)) = (input, memory) else {
         return Err(ApiError::internal().into());
     };
@@ -744,6 +781,7 @@ async fn start_run(
             input,
             model,
             instructions: agent.instructions,
+            limits,
             channel: None,
             memory,
         },
@@ -771,7 +809,7 @@ async fn start_run(
     .await;
     // The run as it committed: never read again, so a failed read can't turn
     // a committed start into an error a retry would start again.
-    Ok(envelope(StatusCode::CREATED, run_view(*receipt.run)))
+    Ok(envelope(StatusCode::CREATED, run_view(*receipt.run, &state.run_limits)))
 }
 
 async fn cancel_run(
@@ -825,7 +863,7 @@ async fn cancel_run(
         &receipt,
     )
     .await;
-    Ok(envelope(StatusCode::OK, run_view(*receipt.run)))
+    Ok(envelope(StatusCode::OK, run_view(*receipt.run, &state.run_limits)))
 }
 
 /// Records the decision the customer's product made on the call a run
@@ -917,5 +955,5 @@ async fn resolve_approval(
         &receipt,
     )
     .await;
-    Ok(envelope(StatusCode::OK, run_view(*receipt.run)))
+    Ok(envelope(StatusCode::OK, run_view(*receipt.run, &state.run_limits)))
 }

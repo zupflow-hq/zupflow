@@ -82,6 +82,10 @@ const { items } = await zupflow.runs.attempts(workspaceId, run.id);
 
 Each attempt is one request to the model, with the provider's count for its answer. A turn is asked again, as its next attempt, when the provider gives no answer, so a turn can have several; at most one is `committed`. The attempts' usage sums to the run's. Use them when what a request costs depends on the request itself, such as a rate that changes with the size of the prompt.
 
+## Limits
+
+A run starts with [its agent's limits](/concepts/agents/#limits) on turns and tokens, and the deployment's defaults for the counts the agent leaves unset. Its `limits` show what it started with, and stay as they are whatever the agent's become. A run that reaches one fails with `too_many_turns` or `token_limit`; its `usage` says what it had taken by then.
+
 ## Approvals
 
 When a call needs approval, the run pauses with `waiting_for_approval`, records `approval.requested` with the call's ID and arguments, and Zupflow sends the `run.waiting_for_approval` webhook. Your product shows the person what the agent wants to do; your backend sends the decision:

@@ -14,6 +14,7 @@
 import type { ApiKeyId, RunError, RunEvent, RunEventType, ToolCallId } from "@zupflow/sdk";
 import { sampleToolCall } from "./catalog";
 import { newId } from "./ids";
+import { limitReached } from "./limits";
 import { memoryTypeNow, runMemoryOf, saveFromRun } from "./memory";
 import type { Db, PlannedCall, PlannedMemoryCall, RunEventRow, RunRow, RunStep } from "./model";
 import { runRoute } from "./model-scope";
@@ -323,7 +324,13 @@ function modelRefusal(db: Db, run: RunRow): RunError | null {
  * report no writes. Nothing is counted until its answer comes back
  * (`answerTurn`): a request with no answer is in no sum.
  */
-function modelTurn(db: Db, run: RunRow, at: string, fresh: number): void {
+function modelTurn(db: Db, run: RunRow, at: string, fresh: number): boolean {
+  // Checked before each request, against what the run's answers took so far.
+  const reached = limitReached(run);
+  if (reached) {
+    finish(db, run, at, reached);
+    return false;
+  }
   const cached = run.prompt_tokens;
   run.attempts.push({
     turn: run.attempts.length,
@@ -338,6 +345,7 @@ function modelTurn(db: Db, run: RunRow, at: string, fresh: number): void {
   });
   run.usage.model_attempts += 1;
   run.prompt_tokens = cached + fresh;
+  return true;
 }
 
 /** The request the run waits on an answer to, if one is out. */
@@ -351,11 +359,13 @@ function openAttempt(run: RunRow) {
  * becomes the run's turn, its tokens join the run's usage, and the timeline
  * says what this answer alone took. A step the model takes with no request
  * out (it was told a call was skipped) is a turn of its own, asked now.
+ * `false` when that request couldn't be made: the run reached a limit, and
+ * failed there.
  */
-function answerTurn(db: Db, run: RunRow, at: string, output: number): void {
-  if (!openAttempt(run)) modelTurn(db, run, at, 150);
+function answerTurn(db: Db, run: RunRow, at: string, output: number): boolean {
+  if (!openAttempt(run) && !modelTurn(db, run, at, 150)) return false;
   const attempt = openAttempt(run);
-  if (!attempt) return;
+  if (!attempt) return false;
   const usage = {
     input_tokens: attempt.reads.input,
     output_tokens: output,
@@ -377,6 +387,7 @@ function answerTurn(db: Db, run: RunRow, at: string, output: number): void {
     usage,
     committed: true,
   });
+  return true;
 }
 
 /** The answer to the request that is out, when the model's next step is a call rather than words. */
@@ -429,12 +440,11 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         return "finished";
       }
       run.model.key_version = runRoute(db, run)?.connection.key_version ?? null;
-      modelTurn(db, run, at, 900 + Math.floor(rng() * 2600));
-      return "continue";
+      return modelTurn(db, run, at, 900 + Math.floor(rng() * 2600)) ? "continue" : "finished";
     }
 
     case "message":
-      answerTurn(db, run, at, 20 + Math.floor(rng() * 60));
+      if (!answerTurn(db, run, at, 20 + Math.floor(rng() * 60))) return "finished";
       pushEvent(db, run, at, "message.assistant", { text: step.text });
       return "continue";
 
@@ -484,8 +494,7 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         result,
         duration_ms: step.duration_ms,
       });
-      modelTurn(db, run, at, 200 + Math.floor(rng() * 1800));
-      return "continue";
+      return modelTurn(db, run, at, 200 + Math.floor(rng() * 1800)) ? "continue" : "finished";
     }
 
     case "memory_call": {
@@ -521,8 +530,7 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
           duration_ms: step.duration_ms,
         });
       }
-      modelTurn(db, run, at, 100 + Math.floor(rng() * 400));
-      return "continue";
+      return modelTurn(db, run, at, 100 + Math.floor(rng() * 400)) ? "continue" : "finished";
     }
 
     case "complete": {
@@ -530,7 +538,7 @@ export function advanceRun(db: Db, run: RunRow, at: string, rng: Rng): StepOutco
         step.parts.length > 0
           ? `Done — I ${sentence(step.parts.map((p) => p.text))}.${step.closing ? ` ${step.closing}` : ""}`
           : step.fallback;
-      answerTurn(db, run, at, 120 + Math.floor(rng() * 700));
+      if (!answerTurn(db, run, at, 120 + Math.floor(rng() * 700))) return "finished";
       pushEvent(db, run, at, "message.assistant", { text });
       run.output = text;
       run.status = "completed";

@@ -26,6 +26,7 @@ use zupflow_core::audit::Audit;
 use zupflow_core::ids::{AgentId, AppId, GrantId, InstallationId, MemoryTypeId, ModelId, OrganizationId, WorkspaceId};
 use zupflow_core::memory::{AgentMemory, Forget};
 use zupflow_core::policy::{AppToolLevel, GrantLevels, NewToolLevel, PolicySettings, ToolLevel};
+use zupflow_core::runs::{LimitField, RunLimits};
 use zupflow_core::time::Timestamp;
 
 use crate::Database;
@@ -66,7 +67,8 @@ fn read(error: impl std::fmt::Display) -> AgentError {
 macro_rules! agent_select {
     () => {
         "SELECT a.id, a.organization_id, a.workspace_id, a.name, a.description, a.model_id, a.memory, \
-         a.memory_type_id, a.instructions, a.status, a.created_at, a.updated_at, \
+         a.memory_type_id, a.max_turns, a.max_output_tokens, a.max_uncached_input_tokens, \
+         a.max_cache_read_input_tokens, a.instructions, a.status, a.created_at, a.updated_at, \
          (SELECT count(*) FROM agent_grants g \
           WHERE g.organization_id = ?1 AND g.workspace_id = ?2 AND g.agent_id = a.id) AS grant_count \
          FROM agents a WHERE a.organization_id = ?1 AND a.workspace_id = ?2"
@@ -128,6 +130,27 @@ const UPDATE_GRANT: &str = concat!(
     grant_columns!()
 );
 
+/// The four limits a row holds (an agent's, or a run's), from its columns
+/// `max_turns`, `max_output_tokens`, `max_uncached_input_tokens` and
+/// `max_cache_read_input_tokens`: `None` where a column is NULL.
+pub(crate) fn limits_from(row: &SqliteRow) -> Result<RunLimits, &'static str> {
+    let mut limits = RunLimits::default();
+    for field in LimitField::ALL {
+        let value = row
+            .try_get::<Option<i64>, _>(field.as_str())
+            .map_err(|_| "a limit that can't be read")?
+            .map(|value| u64::try_from(value).map_err(|_| "a negative limit"))
+            .transpose()?;
+        limits.set(field, value);
+    }
+    Ok(limits)
+}
+
+/// One of a row's limits as its column holds it.
+pub(crate) fn limit_column(limits: &RunLimits, field: LimitField) -> Option<i64> {
+    limits.get(field).map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
 fn agent_from(row: &SqliteRow) -> Result<Agent, AgentError> {
     let status: String = row.try_get("status").map_err(read)?;
     let grant_count: i64 = row.try_get("grant_count").map_err(read)?;
@@ -147,6 +170,7 @@ fn agent_from(row: &SqliteRow) -> Result<Agent, AgentError> {
             .map_err(read)?
             .map(ModelId::from_uuid),
         memory: AgentMemory::from_stored(&memory, memory_type_id).ok_or_else(|| read("an unknown agent memory"))?,
+        limits: limits_from(row).map_err(read)?,
         instructions: row.try_get("instructions").map_err(read)?,
         status: AgentStatus::parse(&status).ok_or_else(|| read("an unknown agent status"))?,
         grant_count: u64::try_from(grant_count).map_err(read)?,
@@ -377,8 +401,9 @@ impl AgentStore for SqliteAgentStore {
         check_memory(&mut transaction, organization_id, memory).await?;
         sqlx::query(
             "INSERT INTO agents (id, organization_id, workspace_id, name, description, model_id, memory, \
-             memory_type_id, instructions, status, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+             memory_type_id, max_turns, max_output_tokens, max_uncached_input_tokens, \
+             max_cache_read_input_tokens, instructions, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
         )
         .bind(agent_id.uuid())
         .bind(organization_id.uuid())
@@ -388,6 +413,10 @@ impl AgentStore for SqliteAgentStore {
         .bind(agent.model_id.map(|id| id.uuid()))
         .bind(memory.as_str())
         .bind(memory.memory_type_id().map(|id| id.uuid()))
+        .bind(limit_column(&agent.limits, LimitField::MaxTurns))
+        .bind(limit_column(&agent.limits, LimitField::MaxOutputTokens))
+        .bind(limit_column(&agent.limits, LimitField::MaxUncachedInputTokens))
+        .bind(limit_column(&agent.limits, LimitField::MaxCacheReadInputTokens))
         .bind(&agent.instructions)
         .bind(now)
         .bind(now)
@@ -442,10 +471,16 @@ impl AgentStore for SqliteAgentStore {
         } else {
             None
         };
+        let sent_limit = |field: LimitField| changes.limits.as_ref().and_then(|limits| limit_column(limits, field));
         let updated = sqlx::query(
             "UPDATE agents SET name = coalesce(?, name), description = coalesce(?, description), \
              model_id = CASE WHEN ? THEN ? ELSE model_id END, memory = coalesce(?, memory), \
-             memory_type_id = CASE WHEN ? THEN ? ELSE memory_type_id END, instructions = coalesce(?, instructions), \
+             memory_type_id = CASE WHEN ? THEN ? ELSE memory_type_id END, \
+             max_turns = CASE WHEN ? THEN ? ELSE max_turns END, \
+             max_output_tokens = CASE WHEN ? THEN ? ELSE max_output_tokens END, \
+             max_uncached_input_tokens = CASE WHEN ? THEN ? ELSE max_uncached_input_tokens END, \
+             max_cache_read_input_tokens = CASE WHEN ? THEN ? ELSE max_cache_read_input_tokens END, \
+             instructions = coalesce(?, instructions), \
              status = coalesce(?, status), updated_at = ? WHERE organization_id = ? AND workspace_id = ? AND id = ?",
         )
         .bind(changes.name.as_deref())
@@ -455,6 +490,15 @@ impl AgentStore for SqliteAgentStore {
         .bind(memory.map(AgentMemory::as_str))
         .bind(memory.is_some())
         .bind(memory.and_then(AgentMemory::memory_type_id).map(|id| id.uuid()))
+        // Sent, the limits are replaced whole.
+        .bind(changes.limits.is_some())
+        .bind(sent_limit(LimitField::MaxTurns))
+        .bind(changes.limits.is_some())
+        .bind(sent_limit(LimitField::MaxOutputTokens))
+        .bind(changes.limits.is_some())
+        .bind(sent_limit(LimitField::MaxUncachedInputTokens))
+        .bind(changes.limits.is_some())
+        .bind(sent_limit(LimitField::MaxCacheReadInputTokens))
         .bind(changes.instructions.as_deref())
         .bind(changes.status.map(AgentStatus::as_str))
         .bind(Timestamp::now().millis())
@@ -856,6 +900,7 @@ mod tests {
         let store = SqliteAgentStore::new(database.clone());
         let org = tenant.organization_id;
         let new = NewAgent {
+            limits: zupflow_core::runs::RunLimits::default(),
             name: "A".to_owned(),
             description: String::new(),
             model_id: None,

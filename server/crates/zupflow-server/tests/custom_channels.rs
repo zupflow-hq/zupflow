@@ -250,6 +250,66 @@ async fn answers_every_dm_and_delivers_the_answer_signed() {
 }
 
 #[tokio::test]
+async fn starts_a_chats_run_with_its_agents_limits_as_they_are_then() {
+    let chat = chat().await;
+    let limit = |limits: Value| {
+        let setup = &chat.setup;
+        async move {
+            let (status, body) = setup
+                .kit
+                .send(
+                    call(
+                        "alice",
+                        Method::PATCH,
+                        format!("/v1/workspaces/{}/agents/{}", setup.ws, setup.agent),
+                    )
+                    .naming(&setup.org)
+                    .body(json!({ "limits": limits })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    let dm = json!({ "id": "dm-ana", "kind": "dm" });
+    limit(json!({ "max_turns": 7, "max_output_tokens": 50_000 })).await;
+    chat.tell(message("d-1", dm.clone(), "hello there", false)).await;
+    chat.work().await;
+    // Loosened before the next message: the first run keeps what it
+    // started with, and the next one takes the agent's as they are now.
+    limit(json!({ "max_turns": 9 })).await;
+    chat.setup
+        .server
+        .providers
+        .script(URL, 200, json!({ "message_id": "m-answer-2" }));
+    chat.tell(message("d-2", dm, "and the deploy?", false)).await;
+    chat.work().await;
+    let runs = chat.runs().await;
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        runs[0]["limits"],
+        json!({
+            "max_turns": 7,
+            "max_output_tokens": 50_000,
+            "max_uncached_input_tokens": null,
+            "max_cache_read_input_tokens": null,
+        })
+    );
+    assert_eq!(
+        runs[1]["limits"],
+        json!({
+            "max_turns": 9,
+            "max_output_tokens": null,
+            "max_uncached_input_tokens": null,
+            "max_cache_read_input_tokens": null,
+        })
+    );
+    assert_eq!(
+        runs[1]["session_id"], runs[0]["session_id"],
+        "limits start no new session"
+    );
+}
+
+#[tokio::test]
 async fn answers_a_mention_in_a_channel_in_its_thread_and_ignores_the_rest() {
     let chat = chat().await;
     let general = json!({ "id": "general", "kind": "channel", "name": "general" });

@@ -40,6 +40,7 @@ import {
   type ModelConnectionId,
   type OrganizationId,
   type PutAgentChannelInput,
+  type UpdateAgentInput,
   type UpdateAppInput,
   type UpdateChannelToolLevelsInput,
   type UpdateDefaultMemoryTypeInput,
@@ -2497,10 +2498,8 @@ export function contractSuite(target: Target) {
         const first = await owner.runs.attempts(sandbox, run.id, { limit: 1 });
         expect(first.pagination).toMatchObject({ total: attempts.length });
         const cursor = must(first.pagination.next_cursor, "next page of attempts");
-        const other = must(
-          (await owner.runs.list(sandbox, { limit: 100 })).items.find((candidate) => candidate.id !== run.id),
-          "another run in acme-sandbox",
-        );
+        const other = await owner.runs.create(sandbox, run.agent_id, { input: "Hello" });
+        await owner.runs.cancel(sandbox, other.id);
         for (const refused of [
           await failure(owner.runs.attempts(sandbox, other.id, { cursor })),
           await failure(owner.runs.attempts(sandbox, run.id, { cursor: "not-a-cursor" })),
@@ -2542,6 +2541,117 @@ export function contractSuite(target: Target) {
             ).toBe(run.usage[field]);
           }
         }
+      });
+
+      it("holds an agent's runs to its limits, and a run tighter still, never looser", async () => {
+        const qa = fx.workspaces.qaPlayground.id;
+        const developer = as("developer");
+        const none = { max_turns: null, max_output_tokens: null, max_uncached_input_tokens: null };
+        const agent = await developer.agents.create(qa, { name: "Limited", description: "", instructions: "" });
+        expect(agent.limits).toBeNull();
+        // With none of its own, a run takes the deployment's: a turn limit, and whatever it sets for tokens.
+        const plain = await owner.runs.create(qa, agent.id, { input: "hi" });
+        expect(plain.limits.max_turns).toBeGreaterThanOrEqual(1);
+        await owner.runs.cancel(qa, plain.id);
+        const born = await developer.agents.create(qa, {
+          name: "Limited from the start",
+          description: "",
+          instructions: "",
+          limits: { max_turns: 1 },
+        });
+        expect(born.limits).toEqual({ ...none, max_turns: 1, max_cache_read_input_tokens: null });
+
+        // Set, they are the agent's, whole: a count left out is the deployment's again.
+        const turns = Math.min(3, plain.limits.max_turns ?? 3);
+        const output = Math.min(2000, plain.limits.max_output_tokens ?? 2000);
+        const set = { ...none, max_turns: turns, max_output_tokens: output, max_cache_read_input_tokens: null };
+        const limited = await developer.agents.update(qa, agent.id, {
+          limits: { max_turns: turns, max_output_tokens: output },
+        });
+        expect(limited.limits).toEqual(set);
+        expect((await owner.agents.get(qa, agent.id)).limits).toEqual(set);
+        expect((await owner.agents.list(qa)).find((a) => a.id === agent.id)?.limits).toEqual(set);
+        // A change that doesn't send them keeps them.
+        expect((await developer.agents.update(qa, agent.id, { description: "Held to a budget." })).limits).toEqual(set);
+
+        // A run starts with its agent's limits, and the deployment's for the rest.
+        const run = await owner.runs.create(qa, agent.id, { input: "hi" });
+        expect(run.limits).toEqual({ ...plain.limits, max_turns: turns, max_output_tokens: output });
+        expect((await owner.runs.get(qa, run.id)).limits).toEqual(run.limits);
+        expect((await owner.runs.list(qa, { agent_id: agent.id })).items.find((r) => r.id === run.id)?.limits).toEqual(
+          run.limits,
+        );
+        // A run can be held tighter than its agent: at its limit, or below; `null` takes the agent's.
+        const tighter = await owner.runs.create(qa, agent.id, {
+          input: "hi",
+          limits: { max_turns: 1, max_output_tokens: output, max_uncached_input_tokens: null },
+        });
+        expect(tighter.limits).toEqual({ ...plain.limits, max_turns: 1, max_output_tokens: output });
+        // Never looser: each count above the agent's is refused, naming it, and nothing starts.
+        const before = (await owner.runs.list(qa, { agent_id: agent.id })).pagination.total;
+        for (const [limits, field] of [
+          [{ max_turns: turns + 1 }, "limits.max_turns"],
+          [{ max_output_tokens: output + 1 }, "limits.max_output_tokens"],
+          [{ max_turns: 1, max_output_tokens: output + 1 }, "limits.max_output_tokens"],
+        ] as const) {
+          const refused = await failure(owner.runs.create(qa, agent.id, { input: "hi", limits }));
+          expect([refused.status, refused.code, Object.keys(refused.fields ?? {})], field).toEqual([
+            422,
+            "limit_above_agent",
+            [field],
+          ]);
+        }
+        expect((await owner.runs.list(qa, { agent_id: agent.id })).pagination.total).toBe(before);
+
+        // A run keeps the limits it started with, whatever its agent's become.
+        const looser = await developer.agents.update(qa, agent.id, { limits: { max_turns: turns } });
+        expect(looser.limits).toEqual({ ...set, max_output_tokens: null });
+        expect((await owner.runs.get(qa, run.id)).limits).toEqual(run.limits);
+        expect((await developer.agents.update(qa, agent.id, { limits: null })).limits).toBeNull();
+        expect((await owner.runs.get(qa, tighter.id)).limits).toEqual(tighter.limits);
+        // Cleared, a run takes the deployment's again.
+        const after = await owner.runs.create(qa, agent.id, { input: "hi" });
+        expect(after.limits).toEqual(plain.limits);
+
+        // A count out of range, or of another shape, is refused where it is, and nothing changes.
+        for (const [limits, field] of [
+          [{ max_turns: 0 }, "limits.max_turns"],
+          [{ max_turns: 501 }, "limits.max_turns"],
+          [{ max_turns: 1.5 }, "limits.max_turns"],
+          [{ max_turns: "3" }, "limits.max_turns"],
+          [{ max_output_tokens: 0 }, "limits.max_output_tokens"],
+          [{ max_uncached_input_tokens: -5 }, "limits.max_uncached_input_tokens"],
+          [{ max_cache_read_input_tokens: 2 ** 53 }, "limits.max_cache_read_input_tokens"],
+          ["many", "limits"],
+          [[1, 2], "limits"],
+        ] as const) {
+          for (const refused of [
+            await failure(developer.agents.update(qa, agent.id, { limits } as unknown as UpdateAgentInput)),
+            await failure(
+              developer.agents.create(qa, {
+                name: "Refused",
+                description: "",
+                instructions: "",
+                limits,
+              } as unknown as CreateAgentInput),
+            ),
+            await failure(owner.runs.create(qa, agent.id, { input: "hi", limits } as unknown as CreateRunInput)),
+          ]) {
+            expect([refused.status, refused.code, Object.keys(refused.fields ?? {})], JSON.stringify(limits)).toEqual([
+              400,
+              "validation_failed",
+              [field],
+            ]);
+          }
+        }
+        expect((await owner.agents.get(qa, agent.id)).limits).toBeNull();
+        expect((await owner.agents.list(qa)).some((a) => a.name === "Refused")).toBe(false);
+
+        // Only a developer or above sets them.
+        const viewer = await failure(as("viewer").agents.update(qa, agent.id, { limits: { max_turns: 2 } }));
+        expect([viewer.status, viewer.code]).toEqual([403, "forbidden"]);
+        expect((await owner.agents.get(qa, agent.id)).limits).toBeNull();
+        for (const started of [run, tighter, after]) await owner.runs.cancel(qa, started.id);
       });
 
       it("never lets the Console act on Production accounts", async () => {

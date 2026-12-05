@@ -425,6 +425,7 @@ impl Server {
         };
         let state = AppState {
             clock: Arc::new(zupflow_core::time::SystemClock),
+            run_limits: zupflow_server::run_engine::limits(&zupflow_core::runs::RunLimits::default()),
             identity,
             organizations: Arc::new(SqliteOrganizationStore::new(database.clone())),
             workspaces: Arc::new(SqliteWorkspaceStore::new(database.clone())),

@@ -1008,6 +1008,166 @@ async fn lists_runs_within_their_workspace_and_organization() {
 }
 
 #[tokio::test]
+async fn holds_a_run_to_its_agents_limits_and_to_its_own() {
+    let setup = setup().await;
+    let limit = |limits: Value| {
+        let (org, ws, agent) = (setup.org.clone(), setup.sandbox.clone(), setup.agent.clone());
+        let server = &setup.server;
+        async move {
+            let (status, body) = server
+                .send(
+                    call("alice", Method::PATCH, format!("/v1/workspaces/{ws}/agents/{agent}"))
+                        .naming(&org)
+                        .body(json!({ "limits": limits })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"]["limits"].clone()
+        }
+    };
+    let start = |body: Value| {
+        let (org, ws, agent) = (setup.org.clone(), setup.sandbox.clone(), setup.agent.clone());
+        let server = &setup.server;
+        async move {
+            server
+                .send(
+                    call(
+                        "alice",
+                        Method::POST,
+                        format!("/v1/workspaces/{ws}/agents/{agent}/runs"),
+                    )
+                    .naming(&org)
+                    .body(body),
+                )
+                .await
+        }
+    };
+    // Two turns: a call, then the answer that reads its result.
+    let two_turns = setup.calling("lookup", r#"{"q":"invoices"}"#);
+    let no_tokens = json!({
+        "max_output_tokens": null,
+        "max_uncached_input_tokens": null,
+        "max_cache_read_input_tokens": null,
+    });
+    let with = |more: Value| {
+        let mut limits = no_tokens.clone();
+        for (key, value) in more.as_object().unwrap() {
+            limits[key] = value.clone();
+        }
+        limits
+    };
+
+    // With no limits of its own, a run follows the deployment's.
+    let plain = setup.run(&two_turns).await;
+    let done = setup.get(&plain).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["limits"], with(json!({ "max_turns": 10 })));
+
+    // One turn allowed: the run stops rather than ask its model again.
+    assert_eq!(limit(json!({ "max_turns": 1 })).await, with(json!({ "max_turns": 1 })));
+    let stopped = setup.run(&two_turns).await;
+    let failed = setup.get(&stopped).await;
+    assert_eq!(
+        (failed["status"].as_str(), failed["error"]["code"].as_str()),
+        (Some("failed"), Some("too_many_turns")),
+        "{failed}"
+    );
+    assert_eq!(failed["limits"], with(json!({ "max_turns": 1 })));
+    assert_eq!(failed["usage"]["model_attempts"], 1, "its model was asked once");
+    assert_eq!(failed["usage"]["tool_calls"], 1, "and the call it asked for was made");
+    assert_eq!(
+        setup.events(&stopped).await.last().unwrap()["data"]["usage"],
+        failed["usage"],
+        "a failed run says what it took"
+    );
+    // A run that started before keeps the limits it started with.
+    assert_eq!(setup.get(&plain).await["limits"], done["limits"]);
+
+    // A token limit is checked the same way, between requests: the answer
+    // that reaches it is counted, and the next request isn't made.
+    limit(json!({ "max_turns": 5, "max_output_tokens": 1 })).await;
+    let over = setup.run(&two_turns).await;
+    let failed = setup.get(&over).await;
+    assert_eq!(
+        (failed["status"].as_str(), failed["error"]["code"].as_str()),
+        (Some("failed"), Some("token_limit")),
+        "{failed}"
+    );
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reaching its limit of 1")
+    );
+    assert!(failed["usage"]["output_tokens"].as_u64().unwrap() >= 1);
+    assert_eq!(failed["usage"]["model_attempts"], 1);
+    // A run that ends in one answer never meets the limit it would pass.
+    let short = setup.run("hello there").await;
+    assert_eq!(setup.get(&short).await["status"], "completed");
+
+    // A run can be started tighter than its agent, never looser.
+    limit(json!({ "max_turns": 5 })).await;
+    let (status, tighter) = start(json!({ "input": two_turns, "limits": { "max_turns": 1 } })).await;
+    assert_eq!(status, StatusCode::CREATED, "{tighter}");
+    assert_eq!(tighter["data"]["limits"], with(json!({ "max_turns": 1 })));
+    setup.work().await;
+    assert_eq!(setup.get(id(&tighter["data"])).await["error"]["code"], "too_many_turns");
+    for (limits, field) in [
+        (json!({ "max_turns": 6 }), "limits.max_turns"),
+        // Above the deployment's default, where the agent sets none.
+        (json!({ "max_turns": 5, "max_output_tokens": 10 }), ""),
+    ] {
+        let (status, body) = start(json!({ "input": "hi", "limits": limits })).await;
+        if field.is_empty() {
+            // Nothing limits output tokens here, so any number is tighter.
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["data"]["limits"]["max_output_tokens"], 10);
+            continue;
+        }
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "limit_above_agent"),
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["fields"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            [field]
+        );
+    }
+    // Shapes that aren't limits are refused where they are.
+    for (limits, field) in [
+        (json!({ "max_turns": 0 }), "limits.max_turns"),
+        (json!({ "max_turns": 501 }), "limits.max_turns"),
+        (json!({ "max_output_tokens": 1.5 }), "limits.max_output_tokens"),
+        (
+            json!({ "max_uncached_input_tokens": "9" }),
+            "limits.max_uncached_input_tokens",
+        ),
+        (
+            json!({ "max_cache_read_input_tokens": -1 }),
+            "limits.max_cache_read_input_tokens",
+        ),
+        (json!("tight"), "limits"),
+        (Value::Null, "limits"),
+    ] {
+        let (status, body) = start(json!({ "input": "hi", "limits": limits })).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "validation_failed"),
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["fields"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            [field]
+        );
+    }
+    // Cleared, the agent's runs follow the deployment's again.
+    assert_eq!(limit(Value::Null).await, Value::Null);
+    let again = setup.run(&two_turns).await;
+    assert_eq!(setup.get(&again).await["status"], "completed");
+}
+
+#[tokio::test]
 async fn announces_each_event_on_the_workspace_and_its_environment() {
     let setup = setup().await;
     let (org, ws) = setup.scope();

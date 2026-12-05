@@ -186,6 +186,7 @@ const agent: Agent = {
   model_id: null,
   memory: "default",
   memory_type_id: null,
+  limits: null,
   instructions: "",
   status: "active",
   grant_count: 0,

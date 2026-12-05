@@ -68,6 +68,7 @@ async fn main() -> ExitCode {
     let runs = Arc::new(zupflow_sqlite::SqliteRunStore::new(database.clone()));
     let state = AppState {
         clock: Arc::new(zupflow_core::time::SystemClock),
+        run_limits: zupflow_server::run_engine::limits(&config.run_limits),
         identity,
         organizations: Arc::new(SqliteOrganizationStore::new(database.clone())),
         workspaces: Arc::new(SqliteWorkspaceStore::new(database.clone())),

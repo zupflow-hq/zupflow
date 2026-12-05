@@ -34,6 +34,7 @@ use crate::audit::Audit;
 use crate::ids::{AgentId, GrantId, InstallationId, MemoryTypeId, ModelId, OrganizationId, WorkspaceId};
 use crate::memory::AgentMemory;
 use crate::policy::{GrantLevels, LevelRefusal, level_refusal};
+use crate::runs::RunLimits;
 use crate::time::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -74,6 +75,9 @@ pub struct Agent {
     /// The memory its runs start with: the organization's default type
     /// unless it names a type of its own or has none.
     pub memory: AgentMemory,
+    /// What each of its runs may take; a count it doesn't set follows the
+    /// deployment's default. A run keeps the limits it was admitted with.
+    pub limits: RunLimits,
     pub instructions: String,
     pub status: AgentStatus,
     /// How many grants it holds, counted when read.
@@ -92,6 +96,8 @@ pub struct NewAgent {
     /// Applied over the default by the store, its type one of the
     /// organization's.
     pub memory: SentMemory,
+    /// Each count checked by the caller ([`RunLimits::in_range`]).
+    pub limits: RunLimits,
     pub instructions: String,
 }
 
@@ -105,6 +111,8 @@ pub struct AgentChanges {
     /// Applied by the store over the agent's memory as it reads it; nothing
     /// sent keeps it.
     pub memory: SentMemory,
+    /// Replaces the agent's limits whole: a count it leaves unset is unset.
+    pub limits: Option<RunLimits>,
     pub instructions: Option<String>,
     pub status: Option<AgentStatus>,
 }

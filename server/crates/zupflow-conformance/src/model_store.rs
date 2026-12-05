@@ -246,6 +246,7 @@ async fn agent(
             workspace,
             AgentId::generate(),
             &NewAgent {
+                limits: zupflow_core::runs::RunLimits::default(),
                 name: name.to_owned(),
                 description: String::new(),
                 model_id,

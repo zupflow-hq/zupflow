@@ -232,6 +232,125 @@ pub struct RunUsage {
     pub attempts_without_usage: u64,
 }
 
+/// What a run may take before it stops: the contract's `RunLimits`. Each
+/// count is its own; `None` leaves it to the deployment's default
+/// ([`reducer::Limits`]), which for a token count may be no limit.
+///
+/// An agent holds one for its runs, and a run keeps the one it was admitted
+/// with: its agent's then, tightened by what the run was started with. The
+/// reducer compares them with what the run's answers took so far, before
+/// each request to the model, so the request that crosses a limit is still
+/// answered and counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RunLimits {
+    /// The most requests to the model that become turns.
+    pub max_turns: Option<u32>,
+    /// The most tokens the model writes.
+    pub max_output_tokens: Option<u64>,
+    /// The most tokens the model reads that its provider didn't serve from
+    /// its prompt cache: the input less what the cache served.
+    pub max_uncached_input_tokens: Option<u64>,
+    /// The most tokens the model reads from its provider's prompt cache.
+    pub max_cache_read_input_tokens: Option<u64>,
+}
+
+/// One count of a [`RunLimits`], as a field error names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitField {
+    MaxTurns,
+    MaxOutputTokens,
+    MaxUncachedInputTokens,
+    MaxCacheReadInputTokens,
+}
+
+impl LimitField {
+    pub const ALL: [Self; 4] = [
+        Self::MaxTurns,
+        Self::MaxOutputTokens,
+        Self::MaxUncachedInputTokens,
+        Self::MaxCacheReadInputTokens,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxTurns => "max_turns",
+            Self::MaxOutputTokens => "max_output_tokens",
+            Self::MaxUncachedInputTokens => "max_uncached_input_tokens",
+            Self::MaxCacheReadInputTokens => "max_cache_read_input_tokens",
+        }
+    }
+}
+
+impl RunLimits {
+    /// The most turns a limit can allow.
+    pub const MAX_TURNS: u32 = 500;
+    /// The most tokens a limit can allow.
+    pub const MAX_TOKENS: u64 = 1_000_000_000_000;
+
+    /// Whether it sets no count at all.
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn get(&self, field: LimitField) -> Option<u64> {
+        match field {
+            LimitField::MaxTurns => self.max_turns.map(u64::from),
+            LimitField::MaxOutputTokens => self.max_output_tokens,
+            LimitField::MaxUncachedInputTokens => self.max_uncached_input_tokens,
+            LimitField::MaxCacheReadInputTokens => self.max_cache_read_input_tokens,
+        }
+    }
+
+    /// Sets one count; a turn limit past `u32` is kept at its most.
+    pub fn set(&mut self, field: LimitField, value: Option<u64>) {
+        match field {
+            LimitField::MaxTurns => self.max_turns = value.map(|turns| u32::try_from(turns).unwrap_or(u32::MAX)),
+            LimitField::MaxOutputTokens => self.max_output_tokens = value,
+            LimitField::MaxUncachedInputTokens => self.max_uncached_input_tokens = value,
+            LimitField::MaxCacheReadInputTokens => self.max_cache_read_input_tokens = value,
+        }
+    }
+
+    /// Whether `value` is one `field` can hold: 1 to the most it allows.
+    pub fn in_range(field: LimitField, value: u64) -> bool {
+        let most = match field {
+            LimitField::MaxTurns => u64::from(Self::MAX_TURNS),
+            _ => Self::MAX_TOKENS,
+        };
+        (1..=most).contains(&value)
+    }
+
+    /// Each count of this, and `defaults`' where this sets none.
+    pub fn or(self, defaults: Self) -> Self {
+        let mut limits = self;
+        for field in LimitField::ALL {
+            if limits.get(field).is_none() {
+                limits.set(field, defaults.get(field));
+            }
+        }
+        limits
+    }
+
+    /// An agent's limits held tighter by what a run asks for: each count
+    /// `asked` sets takes the agent's place. A count asked above `most`
+    /// (the agent's, and the deployment's default where the agent sets
+    /// none) is refused, naming it and the most it can be: a run is never
+    /// looser than its agent.
+    pub fn tightened_by(self, asked: Self, most: Self) -> Result<Self, (LimitField, u64)> {
+        let mut limits = self;
+        for field in LimitField::ALL {
+            let Some(value) = asked.get(field) else { continue };
+            if let Some(most) = most.get(field)
+                && value > most
+            {
+                return Err((field, most));
+            }
+            limits.set(field, Some(value));
+        }
+        Ok(limits)
+    }
+}
+
 /// One request a run sent its model, as the API shows it: the contract's
 /// `ModelAttempt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +439,9 @@ pub struct Run {
     pub input: String,
     pub output: Option<String>,
     pub usage: RunUsage,
+    /// The limits it was admitted with: a count it doesn't set follows the
+    /// deployment's default.
+    pub limits: RunLimits,
     pub error: Option<Failure>,
     pub created_at: Timestamp,
     pub started_at: Option<Timestamp>,
@@ -350,6 +472,10 @@ pub struct NewRun {
     /// change to either doesn't change a run under way.
     pub model: crate::model_store::RunModel,
     pub instructions: String,
+    /// What the run may take: its agent's limits as it's admitted, tightened
+    /// by what it was started with. Kept with the run, like its model: a
+    /// later change to the agent's doesn't change a run under way.
+    pub limits: RunLimits,
     /// A channel run's session and origin; `None` for any other.
     pub channel: Option<ChannelAdmission>,
 }

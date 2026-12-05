@@ -142,6 +142,7 @@ pub async fn seed(
         workspace_id,
         run_id,
         &NewRun {
+            limits: zupflow_core::runs::RunLimits::default(),
             agent_id,
             session_id: SessionId::generate(),
             trigger: RunTrigger::Api,

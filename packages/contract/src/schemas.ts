@@ -881,6 +881,57 @@ export type AgentGrant = z.infer<typeof AgentGrant>;
 export const AgentMemory = z.enum(["default", "type", "off"]);
 export type AgentMemory = z.infer<typeof AgentMemory>;
 
+/** The most turns a limit can allow, and the most tokens. */
+export const MAX_TURNS_LIMIT = 500;
+export const MAX_TOKENS_LIMIT = 1_000_000_000_000;
+
+const turnsLimit = z.number().int().min(1).max(MAX_TURNS_LIMIT).nullable();
+const tokensLimit = z.number().int().min(1).max(MAX_TOKENS_LIMIT).nullable();
+
+/**
+ * What a run may take before it stops: turns, and tokens in three counts.
+ * A run is checked before each request to its model, against what its
+ * answers took so far (`RunUsage`); at or past a limit it fails, with
+ * `too_many_turns` for the turns and `token_limit` for a token count. The
+ * check sits between requests, so the request that crosses a limit is still
+ * answered and counted: set a limit one request's worth below what the run
+ * must never pass.
+ *
+ * The three token counts are limited apart because they aren't worth the
+ * same: what a model reads from its provider's prompt cache is most of a
+ * long run's input, and the cheapest part of it. Limits are in tokens only;
+ * what a token costs is yours to know.
+ *
+ * `null` leaves a count to the deployment's own default: its turn limit, and
+ * for tokens whatever it sets, which may be no limit.
+ */
+const limitFields = {
+  max_turns: turnsLimit.describe(
+    `The most requests to the model that become turns, 1 to ${MAX_TURNS_LIMIT}: the run fails \`too_many_turns\` rather than ask for one more.`,
+  ),
+  max_output_tokens: tokensLimit.describe("The most tokens the model writes over the whole run."),
+  max_uncached_input_tokens: tokensLimit.describe(
+    "The most tokens the model reads over the whole run that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`.",
+  ),
+  max_cache_read_input_tokens: tokensLimit.describe(
+    "The most tokens the model reads from its provider's prompt cache over the whole run.",
+  ),
+};
+export const RunLimits = named("RunLimits", z.object(limitFields));
+export type RunLimits = z.infer<typeof RunLimits>;
+
+/**
+ * Limits as a create or an update sends them: the whole set at once. A count
+ * left out is `null`.
+ */
+export const RunLimitsInput = z.object({
+  max_turns: limitFields.max_turns.optional(),
+  max_output_tokens: limitFields.max_output_tokens.optional(),
+  max_uncached_input_tokens: limitFields.max_uncached_input_tokens.optional(),
+  max_cache_read_input_tokens: limitFields.max_cache_read_input_tokens.optional(),
+});
+export type RunLimitsInput = z.infer<typeof RunLimitsInput>;
+
 export const Agent = named(
   "Agent",
   z.object({
@@ -897,6 +948,12 @@ export const Agent = named(
     memory: AgentMemory,
     /** The memory type it uses when `memory` is `type`; `null` otherwise. */
     memory_type_id: idSchema("memory_type").nullable(),
+    /**
+     * What each of its runs may take; `null` when it sets none, and its runs
+     * take the deployment's defaults. A run keeps the limits it started
+     * with: changing them here changes the agent's next runs only.
+     */
+    limits: RunLimits.nullable(),
     instructions: z.string(),
     status: AgentStatus,
     grant_count: z.number().int(),
@@ -918,6 +975,10 @@ export type Agent = z.infer<typeof Agent>;
  * `fields.memory_type_id`, otherwise). It names one of the organization's
  * memory types (`422 unknown_memory_type`, `fields.memory_type_id`, for any
  * other).
+ *
+ * `limits` is what each run of the agent may take (`RunLimits`); omitted or
+ * `null`, the deployment's defaults. A count out of range is
+ * `400 validation_failed`, naming it (`fields["limits.max_turns"]`).
  */
 export const CreateAgentInput = z.object({
   name: z.string(),
@@ -925,6 +986,7 @@ export const CreateAgentInput = z.object({
   model_id: idSchema("model").nullable().optional(),
   memory: AgentMemory.optional(),
   memory_type_id: idSchema("memory_type").nullable().optional(),
+  limits: RunLimitsInput.nullable().optional(),
   instructions: z.string(),
 });
 export type CreateAgentInput = z.infer<typeof CreateAgentInput>;
@@ -942,6 +1004,12 @@ export const UpdateAgentInput = z.object({
   memory: AgentMemory.optional(),
   /** Omitted keeps the agent's; a new one moves an agent on `type` to that type. */
   memory_type_id: idSchema("memory_type").nullable().optional(),
+  /**
+   * Omitted keeps the agent's. Sent, it replaces them whole: a count left
+   * out goes back to the deployment's default, and `null` clears them all.
+   * Runs under way keep the limits they started with.
+   */
+  limits: RunLimitsInput.nullable().optional(),
   instructions: z.string().optional(),
   status: AgentStatus.optional(),
 });
@@ -2325,6 +2393,13 @@ const runFields = {
   input: z.string(),
   output: z.string().nullable(),
   usage: RunUsage,
+  /**
+   * What the run may take. Its agent's limits when it started, tightened by
+   * what the run was started with, are fixed from then on; a count neither
+   * set follows the deployment's default, shown as it is now. `max_turns`
+   * is always a number; a token count is `null` where nothing limits it.
+   */
+  limits: RunLimits,
   error: RunError.nullable(),
   created_at: instant,
   started_at: instant.nullable(),
@@ -2341,6 +2416,9 @@ export const CreateRunInput = z.object({
   input: z.string(),
   memory: RunMemory.optional().describe(
     "`agent` (the default): the agent's memory as it's set. `off`: the run recalls nothing, and every call to a memory tool is refused. Any other value is `400 validation_failed` (`fields.memory`).",
+  ),
+  limits: RunLimitsInput.optional().describe(
+    "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's.",
   ),
 });
 export type CreateRunInput = z.infer<typeof CreateRunInput>;

@@ -158,6 +158,16 @@
               }
             ]
           },
+          "limits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunLimits"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "instructions": {
             "type": "string"
           },
@@ -203,6 +213,7 @@
           "model_id",
           "memory",
           "memory_type_id",
+          "limits",
           "instructions",
           "status",
           "grant_count",
@@ -4799,6 +4810,9 @@
           "usage": {
             "$ref": "#/components/schemas/RunUsage"
           },
+          "limits": {
+            "$ref": "#/components/schemas/RunLimits"
+          },
           "error": {
             "anyOf": [
               {
@@ -4849,6 +4863,7 @@
           "input",
           "output",
           "usage",
+          "limits",
           "error",
           "created_at",
           "started_at",
@@ -5043,6 +5058,9 @@
           "usage": {
             "$ref": "#/components/schemas/RunUsage"
           },
+          "limits": {
+            "$ref": "#/components/schemas/RunLimits"
+          },
           "error": {
             "anyOf": [
               {
@@ -5090,6 +5108,7 @@
           "input",
           "output",
           "usage",
+          "limits",
           "error",
           "created_at",
           "started_at",
@@ -6417,6 +6436,69 @@
       "RunId": {
         "type": "string",
         "pattern": "^run_[0-9A-Za-z]{22}$"
+      },
+      "RunLimits": {
+        "type": "object",
+        "properties": {
+          "max_turns": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most requests to the model that become turns, 1 to 500: the run fails `too_many_turns` rather than ask for one more."
+          },
+          "max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000000000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most tokens the model writes over the whole run."
+          },
+          "max_uncached_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000000000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most tokens the model reads over the whole run that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`."
+          },
+          "max_cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000000000000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+          }
+        },
+        "required": [
+          "max_turns",
+          "max_output_tokens",
+          "max_uncached_input_tokens",
+          "max_cache_read_input_tokens"
+        ]
       },
       "RunUsage": {
         "type": "object",
@@ -12336,6 +12418,70 @@
                       }
                     ]
                   },
+                  "limits": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "max_turns": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 500
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most requests to the model that become turns, 1 to 500: the run fails `too_many_turns` rather than ask for one more."
+                          },
+                          "max_output_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model writes over the whole run."
+                          },
+                          "max_uncached_input_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model reads over the whole run that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`."
+                          },
+                          "max_cache_read_input_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "instructions": {
                     "type": "string"
                   }
@@ -12536,6 +12682,70 @@
                     "anyOf": [
                       {
                         "$ref": "#/components/schemas/MemoryTypeId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "limits": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "max_turns": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 500
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most requests to the model that become turns, 1 to 500: the run fails `too_many_turns` rather than ask for one more."
+                          },
+                          "max_output_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model writes over the whole run."
+                          },
+                          "max_uncached_input_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model reads over the whole run that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`."
+                          },
+                          "max_cache_read_input_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 1000000000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                          }
+                        }
                       },
                       {
                         "type": "null"
@@ -13057,6 +13267,64 @@
                       "agent",
                       "off"
                     ]
+                  },
+                  "limits": {
+                    "description": "Limits for this run alone, each at or below its agent's (or, where the agent sets none, the deployment's default): a run can be held tighter than its agent, never looser. A count above the agent's is `422 limit_above_agent`, naming it (`fields[\"limits.max_turns\"]`); one left out or `null` takes the agent's.",
+                    "type": "object",
+                    "properties": {
+                      "max_turns": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most requests to the model that become turns, 1 to 500: the run fails `too_many_turns` rather than ask for one more."
+                      },
+                      "max_output_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000000000000
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most tokens the model writes over the whole run."
+                      },
+                      "max_uncached_input_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000000000000
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most tokens the model reads over the whole run that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`."
+                      },
+                      "max_cache_read_input_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000000000000
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The most tokens the model reads from its provider's prompt cache over the whole run."
+                      }
+                    }
                   }
                 },
                 "required": [

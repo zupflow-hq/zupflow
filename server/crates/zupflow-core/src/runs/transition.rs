@@ -28,7 +28,7 @@ use crate::runs::state::{
     BoundTarget, CallDecision, ClaimantId, Continuation, FrozenMemory, InvocationId, RequestId, Usage, ser,
 };
 use crate::runs::{
-    ApprovalDecision, CallOutcome, CallState, ChannelAdmission, Failure, MemoryMode, RunStatus, RunTrigger,
+    ApprovalDecision, CallOutcome, CallState, ChannelAdmission, Failure, MemoryMode, RunLimits, RunStatus, RunTrigger,
 };
 use crate::time::Timestamp;
 
@@ -176,6 +176,10 @@ pub struct Admit {
     pub connection_id: ModelConnectionId,
     pub instructions: String,
     pub execution_version: u32,
+    /// What the run may take, kept with it. Left out of the request when it
+    /// sets nothing, so an admission without limits digests as it always did.
+    #[serde(skip_serializing_if = "RunLimits::is_unset")]
+    pub limits: RunLimits,
     /// A channel run's session and origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelAdmission>,

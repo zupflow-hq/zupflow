@@ -201,6 +201,7 @@ async fn agent(stores: &Stores<'_>, organization_id: OrganizationId, workspace: 
             workspace,
             AgentId::generate(),
             &NewAgent {
+                limits: zupflow_core::runs::RunLimits::default(),
                 name: name.to_owned(),
                 description: String::new(),
                 model_id: None,
@@ -226,6 +227,7 @@ fn run_model() -> RunModel {
 
 fn new_run(agent_id: AgentId, input: &str) -> NewRun {
     NewRun {
+        limits: zupflow_core::runs::RunLimits::default(),
         agent_id,
         session_id: SessionId::generate(),
         trigger: RunTrigger::Api,
@@ -672,6 +674,7 @@ pub async fn run(stores: Stores<'_>, prepare: Prepare) {
     keeps_a_late_outcome_as_evidence(&stores, a, agent_a).await;
     abandons_a_model_attempt_a_stopped_worker_left(&stores, a, agent_a).await;
     counts_an_answer_that_made_no_turn(&stores, a, b, agent_a, agent_b).await;
+    keeps_the_limits_a_run_was_admitted_with(&stores, a, agent_a).await;
     yields_without_using_an_attempt(&stores, a, agent_a).await;
     fails_a_run_whose_model_stays_silent(&stores, a, agent_a).await;
     waits_as_the_provider_says_and_stops_at_a_second_timeout(&stores, a, agent_a).await;
@@ -4147,6 +4150,121 @@ async fn counts_an_answer_that_made_no_turn(
             (AttemptState::Unanswered, false, None, false)
         ]
     );
+    jobs_of(stores, RUN_JOB, None).await;
+    drain_announcements(stores).await;
+}
+
+/// A run keeps the limits it was admitted with, and stops at them: its
+/// snapshot and the run the API shows both carry them, a run admitted with
+/// none carries none, and one out of range is refused.
+async fn keeps_the_limits_a_run_was_admitted_with(stores: &Stores<'_>, a: Tenant, agent_a: AgentId) {
+    use zupflow_core::runs::reducer::{TOKEN_LIMIT, TOO_MANY_TURNS};
+    use zupflow_core::runs::{LimitField, RunLimits};
+
+    let org = a.organization_id;
+    let plain = admitted(stores, org, a.workspace, agent_a, "No limits").await;
+    assert_eq!(snapshot(stores, plain).await.limits, RunLimits::default());
+    assert_eq!(
+        stores
+            .runs
+            .find_run(org, a.workspace, plain.run)
+            .await
+            .unwrap()
+            .unwrap()
+            .limits,
+        RunLimits::default()
+    );
+    let admit_with = |limits: RunLimits| {
+        let run = RunId::generate();
+        let request = admit(
+            org,
+            a.workspace,
+            run,
+            &NewRun {
+                limits,
+                ..new_run(agent_a, "Limited")
+            },
+        );
+        (
+            At {
+                org,
+                ws: a.workspace,
+                run,
+            },
+            request,
+        )
+    };
+    // One answer's worth of output: the suite's model writes 3 tokens.
+    let limits = RunLimits {
+        max_turns: Some(5),
+        max_output_tokens: Some(3),
+        max_uncached_input_tokens: None,
+        max_cache_read_input_tokens: Some(RunLimits::MAX_TOKENS),
+    };
+    let (at, request) = admit_with(limits);
+    let receipt = committed(apply(stores, at, &request).await);
+    assert_eq!(receipt.run.limits, limits, "the receipt's run carries them");
+    assert_eq!(snapshot(stores, at).await.limits, limits);
+    let listed = stores
+        .runs
+        .list_runs(org, a.workspace, &RunFilter::default(), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.items.iter().find(|run| run.id == at.run).map(|run| run.limits),
+        Some(limits)
+    );
+    // Its first turn asks for a call; settled, the run is at its output
+    // limit, and fails before it asks its model again.
+    let who = claimant();
+    let epoch = claim(stores, at, who).await;
+    prepare(stores, at, who, epoch).await;
+    answer(stores, at, who, epoch, calls(&[("a", "missing_tool")]), |_| allow()).await;
+    assert_eq!(
+        snapshot(stores, at).await.control.continuation,
+        Continuation::NeedModel { turn: 1 }
+    );
+    let (plan, failed) = step(stores, at, &facts(stores, who, Some(epoch))).await;
+    assert!(matches!(request_of(&plan), Operation::Finish(_)), "{plan:?}");
+    assert_eq!(plan.io(), &Io::Nothing, "its model isn't asked again");
+    assert_eq!(kinds(&failed), [RunEventType::RunFailed]);
+    assert_eq!(failed.events[0].data["error"]["code"], json!(TOKEN_LIMIT));
+    assert_eq!(
+        failed.events[0].data["usage"]["output_tokens"],
+        json!(3),
+        "the answer that reached the limit is counted"
+    );
+    assert_eq!(failed.run.status, RunStatus::Failed);
+    assert_eq!(failed.run.limits, limits, "and its limits stay what they were");
+    // A turn limit of its own, below the worker's.
+    let (at, request) = admit_with(RunLimits {
+        max_turns: Some(1),
+        ..RunLimits::default()
+    });
+    committed(apply(stores, at, &request).await);
+    let who = claimant();
+    let epoch = claim(stores, at, who).await;
+    prepare(stores, at, who, epoch).await;
+    answer(stores, at, who, epoch, calls(&[("a", "missing_tool")]), |_| allow()).await;
+    let (_, failed) = step(stores, at, &facts(stores, who, Some(epoch))).await;
+    assert_eq!(failed.events[0].data["error"]["code"], json!(TOO_MANY_TURNS));
+    // A count out of its range is never admitted.
+    for (field, value) in [
+        (LimitField::MaxTurns, 0),
+        (LimitField::MaxTurns, 501),
+        (LimitField::MaxOutputTokens, 0),
+        (LimitField::MaxCacheReadInputTokens, RunLimits::MAX_TOKENS + 1),
+    ] {
+        let mut out_of_range = RunLimits::default();
+        out_of_range.set(field, Some(value));
+        let (at, request) = admit_with(out_of_range);
+        let refused = apply(stores, at, &request).await;
+        assert!(
+            matches!(refused, Err(StoreError::Refused(_))),
+            "{field:?} {value}: {refused:?}"
+        );
+        assert_eq!(stores.runs.find_run(at.org, at.ws, at.run).await.unwrap(), None);
+    }
     jobs_of(stores, RUN_JOB, None).await;
     drain_announcements(stores).await;
 }

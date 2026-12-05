@@ -58,9 +58,9 @@ use zupflow_core::runs::transition::{
     YieldReason,
 };
 use zupflow_core::runs::{
-    AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, Failure, MemoryMode,
-    OrganizationRun, OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter, RunStatus,
-    RunTrigger, RunUsage, TakenIn, UsageDay,
+    AgentActivity, ApprovalDecision, AttemptRecord, AttemptState, CallOutcome, CallState, Failure, LimitField,
+    MemoryMode, OrganizationRun, OrganizationRunFilter, Page, Run, RunChannel, RunEvent, RunEventType, RunFilter,
+    RunLimits, RunStatus, RunTrigger, RunUsage, TakenIn, UsageDay,
 };
 use zupflow_core::scope::Scope;
 use zupflow_core::time::{Clock, SystemClock, Timestamp};
@@ -218,6 +218,7 @@ struct RunRow {
     recall: Option<String>,
     recall_digest: Option<Sha256Digest>,
     usage: RunUsage,
+    limits: RunLimits,
     silent_reason: Option<String>,
 }
 
@@ -231,7 +232,8 @@ async fn run_row(
         "SELECT status, continuation, revision, owner_epoch, owner_claimant, lease_until, cancel_requested_at, \
          execution_version, job_id, agent_id, model, model_id, model_connection_id, instructions, input, memory, \
          memory_type_id, recall, recall_digest, input_tokens, output_tokens, cache_read_input_tokens, \
-         cache_write_input_tokens, tool_calls, silent_reason, ",
+         cache_write_input_tokens, tool_calls, silent_reason, max_turns, max_output_tokens, \
+         max_uncached_input_tokens, max_cache_read_input_tokens, ",
         attempt_counts!(),
         " FROM runs r WHERE organization_id = ? AND workspace_id = ? AND id = ?",
     ))
@@ -265,6 +267,7 @@ async fn run_row(
         recall: row.try_get("recall").map_err(unreadable)?,
         recall_digest: digest(&row, "recall_digest")?,
         usage: run_usage(&row)?,
+        limits: crate::agents::limits_from(&row).map_err(corrupt)?,
         silent_reason: row.try_get("silent_reason").map_err(unreadable)?,
     }))
 }
@@ -565,6 +568,7 @@ async fn load(
                 cache_read_input_tokens: row.usage.cache_read_input_tokens,
                 cache_write_input_tokens: row.usage.cache_write_input_tokens,
             },
+            limits: row.limits,
             session,
             silent_reason: row.silent_reason,
         },
@@ -2474,7 +2478,8 @@ macro_rules! run_columns {
             attempt_counts!(),
             ", r.error_code, r.error_message, \
              r.created_at, r.started_at, r.finished_at, r.channel_connection_id, r.channel_conversation_id, \
-             r.channel_thread_key, r.channel_reason, r.silent_reason, \
+             r.channel_thread_key, r.channel_reason, r.silent_reason, r.max_turns, r.max_output_tokens, \
+             r.max_uncached_input_tokens, r.max_cache_read_input_tokens, \
              (SELECT g.id FROM channel_messages g WHERE g.organization_id = r.organization_id \
               AND g.workspace_id = r.workspace_id AND g.id = r.origin_message_id) AS origin_message_id"
         )
@@ -2538,6 +2543,7 @@ fn run_from(row: &SqliteRow) -> Result<Run, StoreError> {
         input: row.try_get("input").map_err(unreadable)?,
         output: row.try_get("output").map_err(unreadable)?,
         usage: run_usage(row)?,
+        limits: crate::agents::limits_from(row).map_err(corrupt)?,
         error: match (error_code, error_message) {
             (Some(code), Some(message)) => Some(Failure { code, message }),
             _ => None,
@@ -2637,6 +2643,14 @@ async fn admit(
     if request.from_revision() != 0 {
         return Err(StoreError::Refused("an admission that doesn't start from revision 0"));
     }
+    if LimitField::ALL.into_iter().any(|field| {
+        admit
+            .limits
+            .get(field)
+            .is_some_and(|value| !RunLimits::in_range(field, value))
+    }) {
+        return Err(StoreError::Refused("an admission with a limit out of range"));
+    }
     if admit.execution_version != EXECUTION_VERSION {
         return Err(StoreError::Refused(
             "an admission under an execution version this build doesn't advance",
@@ -2678,8 +2692,10 @@ async fn admit(
          memory, model, model_id, model_connection_id, instructions, input_tokens, output_tokens, tool_calls, \
          created_at, execution_version, revision, continuation, channel_session_id, channel_connection_id, \
          channel_conversation_id, channel_thread_key, channel_reason, origin_message_id, session_sequence, \
-         history_start_run_id, offer) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         history_start_run_id, offer, max_turns, max_output_tokens, max_uncached_input_tokens, \
+         max_cache_read_input_tokens) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+         ?, ?, ?, ?)",
     )
     .bind(run_id.uuid())
     .bind(organization_id.uuid())
@@ -2706,6 +2722,18 @@ async fn admit(
     .bind(channel.map(|channel| i64::from(channel.session_sequence)))
     .bind(channel.map(|channel| channel.history_start_run_id.uuid()))
     .bind(offer)
+    // Kept as admitted: a later change to the agent's limits changes its
+    // next runs only.
+    .bind(crate::agents::limit_column(&admit.limits, LimitField::MaxTurns))
+    .bind(crate::agents::limit_column(&admit.limits, LimitField::MaxOutputTokens))
+    .bind(crate::agents::limit_column(
+        &admit.limits,
+        LimitField::MaxUncachedInputTokens,
+    ))
+    .bind(crate::agents::limit_column(
+        &admit.limits,
+        LimitField::MaxCacheReadInputTokens,
+    ))
     .execute(&mut *writer.connection)
     .await
     .map_err(failed("admit"))?;
@@ -3515,6 +3543,7 @@ mod tests {
                 tenant.workspace,
                 AgentId::generate(),
                 &NewAgent {
+                    limits: zupflow_core::runs::RunLimits::default(),
                     name: "A".to_owned(),
                     description: String::new(),
                     model_id: None,
@@ -3531,6 +3560,7 @@ mod tests {
             tenant.workspace,
             run,
             &NewRun {
+                limits: zupflow_core::runs::RunLimits::default(),
                 agent_id: agent.id,
                 session_id: zupflow_core::ids::SessionId::generate(),
                 trigger: RunTrigger::Console,

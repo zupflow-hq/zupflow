@@ -916,6 +916,7 @@ export function toAgent(a: AgentRow): Agent {
     model_id: a.model_id,
     memory: a.memory,
     memory_type_id: a.memory_type_id,
+    limits: a.limits,
     instructions: a.instructions,
     status: a.status,
     grant_count: d.grants.filter((g) => sameWorkspace(g, a) && g.agent_id === a.id).length,

@@ -20,6 +20,11 @@
 //! applies what's sent to the agent as it reads it in the transaction that
 //! writes the agent, checking the model, then the memory, then its type.
 //!
+//! An agent's `limits` are what each of its runs may take: turns, and
+//! tokens in three counts, each `null` for the deployment's default. Sent,
+//! they replace the agent's whole. A run keeps the limits it's admitted
+//! with (`runs.rs`), so a change here reaches the agent's next runs only.
+//!
 //! A grant names tools in its installation's registry: one that isn't there,
 //! or is gone, is refused with a field error, checked by the store in the
 //! transaction that writes the grant. A grant of a catalog app's
@@ -46,12 +51,13 @@ use zupflow_core::environment::Environment;
 use zupflow_core::error::ApiError;
 use zupflow_core::ids::{AgentId, GrantId, InstallationId, MemoryTypeId, ModelId, WorkspaceId};
 use zupflow_core::organizations::MemberRole;
-use zupflow_core::runs::AgentActivity;
+use zupflow_core::runs::{AgentActivity, RunLimits};
 use zupflow_core::time::Timestamp;
 
 use crate::auth::{AppState, Caller, WorkspaceAccess};
 use crate::http::{Failure, envelope};
 use crate::input::{Body, Fields, Object};
+use crate::run_limits::{self, SentLimits};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -87,6 +93,8 @@ struct AgentView {
     memory: &'static str,
     /// Set when `memory` is `type`.
     memory_type_id: Option<MemoryTypeId>,
+    /// What each of its runs may take; `null` when it sets none.
+    limits: Option<RunLimits>,
     instructions: String,
     status: AgentStatus,
     grant_count: u64,
@@ -122,6 +130,7 @@ fn agent_view(agent: Agent, activity: &HashMap<AgentId, AgentActivity>) -> Agent
         model_id: agent.model_id,
         memory: agent.memory.as_str(),
         memory_type_id: agent.memory.memory_type_id(),
+        limits: run_limits::shown(agent.limits),
         instructions: agent.instructions,
         status: agent.status,
         grant_count: agent.grant_count,
@@ -424,6 +433,11 @@ async fn create_agent(
     let environment = access.workspace.environment;
     let model_id = checked_model_id(&body, environment, &mut fields);
     let memory = sent_memory(&body, &mut fields);
+    // Left out or `null`, a new agent sets none.
+    let limits = match run_limits::sent_limits(&body, &mut fields) {
+        SentLimits::Set(limits) => limits,
+        SentLimits::Absent | SentLimits::Null => RunLimits::default(),
+    };
     fields.finish()?;
     let model_id = model_id?.flatten();
     let (Some(name), Some(description), Some(instructions)) = (name, description, instructions) else {
@@ -440,6 +454,7 @@ async fn create_agent(
                 description,
                 model_id,
                 memory,
+                limits,
                 instructions,
             },
             &|agent: &Agent| {
@@ -488,6 +503,13 @@ async fn update_agent(
     let environment = access.workspace.environment;
     let model_id = checked_model_id(&body, environment, &mut fields);
     let memory = sent_memory(&body, &mut fields);
+    // Sent, they replace the agent's whole; `null` clears them. Runs under
+    // way keep the limits they were admitted with.
+    let limits = match run_limits::sent_limits(&body, &mut fields) {
+        SentLimits::Absent => None,
+        SentLimits::Null => Some(RunLimits::default()),
+        SentLimits::Set(limits) => Some(limits),
+    };
     fields.finish()?;
     let model_id = model_id?;
     // As the Console reads it: a status sent pauses or resumes the agent.
@@ -507,6 +529,7 @@ async fn update_agent(
                 description,
                 model_id,
                 memory,
+                limits,
                 instructions,
                 status,
             },

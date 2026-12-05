@@ -26,6 +26,7 @@ import {
 import { CATALOG, type CatalogEntry } from "./catalog";
 import { seedChannels } from "./channel-seed";
 import { newId } from "./ids";
+import { runLimits } from "./limits";
 import { NOTES_DEFAULT_SETTINGS } from "./memory-kinds";
 import type {
   AgentRow,
@@ -355,6 +356,7 @@ export function seed(nowMs: number = Date.now()): Db {
       model_id: null,
       memory: "default",
       memory_type_id: null,
+      limits: null,
       instructions,
       status,
       created_at: ago(createdAgo),
@@ -1238,6 +1240,7 @@ function seedLarkspur(db: Db, nowMs: number) {
     model_id: null,
     memory: "default",
     memory_type_id: null,
+    limits: null,
     instructions: "Keep task titles short and notes clear.",
     status: "active",
     created_at: ago(16 * DAY),
@@ -1577,6 +1580,7 @@ function seedRuns(db: Db, rng: Rng, nowMs: number, specs: RunSeed[]) {
           model_attempts: 0,
           attempts_without_usage: 0,
         },
+        limits: runLimits(spec.agent),
         prompt_tokens: 0,
         attempts: [],
         error: null,

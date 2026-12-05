@@ -31,6 +31,46 @@ An agent's `memory` says what it remembers with: the organization's default memo
 - Changing `memory` to `default` or `off` clears `memory_type_id`.
 - Deleting an agent forgets its memories.
 
+## Limits
+
+An agent's `limits` say what each of its runs may take before it stops: turns, and tokens in three counts.
+
+```ts
+await zupflow.agents.update(workspaceId, agent.id, {
+  limits: {
+    max_turns: 40,
+    max_output_tokens: 20_000,
+    max_uncached_input_tokens: 200_000,
+    max_cache_read_input_tokens: 2_000_000,
+  },
+});
+```
+
+| Limit | What it bounds |
+| --- | --- |
+| `max_turns` | Requests to the model that become turns, 1 to 500. Past it the run fails `too_many_turns`. |
+| `max_output_tokens` | Tokens the model writes, over the whole run. |
+| `max_uncached_input_tokens` | Tokens the model reads that its provider didn't serve from its prompt cache: `input_tokens` less `cache_read_input_tokens`. |
+| `max_cache_read_input_tokens` | Tokens the model reads from its provider's prompt cache. |
+
+A run that reaches a token limit fails `token_limit`, with a message naming the count.
+
+- **Limits are in tokens, never money.** What a token costs depends on your provider, your contract and your own prices, so the arithmetic is yours: divide what a run may cost by your rate for each count. The three counts are limited apart because they aren't worth the same; on a long run most of the input is read from the cache, at a fraction of the rate.
+- **A limit is checked between requests.** Before each request to the model, the run's [usage](/concepts/runs/#usage) so far is compared with its limits. The request that crosses a limit is still answered and counted, so a run can pass a token limit by one request's worth. Set the limit that much below what the run must never take.
+- **A count left out, or `null`, takes the deployment's default**: its turn limit (`ZUPFLOW_MAX_TURNS`), and for tokens whatever it sets, which may be none. `limits: null` clears them all. Sending `limits` replaces the whole set.
+- **A run keeps the limits it started with.** Changing an agent's limits changes its next runs, never one under way. A run's `limits` show what it was started with.
+
+One run can be held tighter than its agent, never looser:
+
+```ts
+await zupflow.runs.create(workspaceId, agent.id, {
+  input,
+  limits: { max_output_tokens: 4_000 }, // at or below the agent's
+});
+```
+
+A count above the agent's (or, where the agent sets none, above the deployment's default) is `422 limit_above_agent`.
+
 ## Grants
 
 A **grant** gives an agent named tools of one installation in the same workspace, and marks which of them need approval.

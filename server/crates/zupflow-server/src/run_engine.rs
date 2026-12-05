@@ -103,7 +103,7 @@ use zupflow_core::runs::store::{
     Applied, REFUSE_WAITING_JOB, RUN_JOB, RunStore, StoreError, installation_of_job, memory_type_of_job, run_of_job,
 };
 use zupflow_core::runs::transition::{Conflict, Operation, SendOutcome, WentAway};
-use zupflow_core::runs::{CallState, Failure, RunEvent};
+use zupflow_core::runs::{CallState, Failure, RunEvent, RunLimits};
 use zupflow_core::scope::{Name, Scope};
 use zupflow_core::tools::{RegisteredTool, ToolError};
 use zupflow_mcp::CallError;
@@ -134,26 +134,30 @@ const SWEEP: Duration = Duration::from_secs(60);
 /// run a worker may be about to park on one.
 const PARKING: Duration = Duration::from_secs(2);
 
-/// The limits a worker runs under: the reducer's, with the lease above.
-fn limits() -> Limits {
+/// The limits a worker runs under: the reducer's, with the lease above and
+/// the deployment's defaults for a run's turns and tokens
+/// ([`crate::config::Config::run_limits`]). A run follows its own limits,
+/// its agent's when it was admitted, and these for each count it doesn't
+/// set.
+pub fn limits(defaults: &RunLimits) -> Limits {
+    let reducer = Limits::default();
     Limits {
         lease_ms: u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX),
-        max_turns: max_turns(),
-        ..Limits::default()
+        max_turns: defaults.max_turns.unwrap_or(reducer.max_turns),
+        max_output_tokens: defaults.max_output_tokens,
+        max_uncached_input_tokens: defaults.max_uncached_input_tokens,
+        max_cache_read_input_tokens: defaults.max_cache_read_input_tokens,
+        ..reducer
     }
 }
 
 /// `ZUPFLOW_MAX_TURNS`: the most turns a run takes before it fails as
-/// `too_many_turns`, from 1 to 500. Unset, or not such a number, it is the
-/// default (10). Long work through tools, like editing a video, takes more
-/// turns than a chat answer does; a deployment that runs such agents raises it.
-/// Read once: it is the same for every run of this process.
-fn max_turns() -> u32 {
-    static MAX_TURNS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MAX_TURNS.get_or_init(|| max_turns_from(std::env::var("ZUPFLOW_MAX_TURNS").ok().as_deref()))
-}
-
-fn max_turns_from(set: Option<&str>) -> u32 {
+/// `too_many_turns`, from 1 to 500, when neither it nor its agent sets a
+/// turn limit. Unset, or not such a number, it is the default (10). Long
+/// work through tools takes more turns than a chat answer does; a
+/// deployment that runs such agents raises it, or sets the limit on the
+/// agents themselves.
+pub(crate) fn max_turns_from(set: Option<&str>) -> u32 {
     set.and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|turns| (1..=500).contains(turns))
         .unwrap_or(Limits::default().max_turns)
@@ -1987,7 +1991,7 @@ async fn handle<P: ToolPort>(state: &AppState, tools: &P, job: Job) {
         claim: None,
         steps: 0,
         last_attempt: attempt >= zupflow_core::runs::store::RUN_JOB_ATTEMPTS,
-        limits: limits(),
+        limits: state.run_limits,
     };
     let finished = match driver.work().await {
         Outcome::Complete => state.jobs.complete(&scope, id, &lease).await,

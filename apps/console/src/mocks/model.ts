@@ -59,6 +59,7 @@ import type {
   RunError,
   RunEvent,
   RunId,
+  RunLimits,
   RunMemory,
   RunStatus,
   RunTrigger,
@@ -268,6 +269,8 @@ export interface AgentRow {
   memory: AgentMemory;
   /** Set exactly when `memory` is `type`: one of the organization's memory types. */
   memory_type_id: MemoryTypeId | null;
+  /** What each of its runs may take; null when it sets none. */
+  limits: RunLimits | null;
   instructions: string;
   status: AgentStatus;
   created_at: string;
@@ -429,6 +432,8 @@ export interface RunRow {
   input: string;
   output: string | null;
   usage: RunUsage;
+  /** What the run may take, fixed when it was created. */
+  limits: RunLimits;
   error: RunError | null;
   created_at: string;
   started_at: string | null;

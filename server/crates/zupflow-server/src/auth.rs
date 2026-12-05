@@ -103,6 +103,10 @@ pub struct AppState {
     /// The time the run engine works by: the system's, except in tests that
     /// move it themselves.
     pub clock: Arc<dyn zupflow_core::time::Clock>,
+    /// The limits a run's worker holds it to: the deployment's defaults for
+    /// turns and tokens, which a run follows for each count neither it nor
+    /// its agent sets ([`crate::config::Config::run_limits`]).
+    pub run_limits: zupflow_core::runs::reducer::Limits,
 }
 
 /// A store failure the caller can do nothing about: the database is a

@@ -1424,11 +1424,24 @@ async fn keeps_runs_their_calls_and_attempts_through_migration_0040() {
             .filter(|column| !columns.contains(column))
             .collect();
         let expected: &[&str] = match table {
-            "runs" => &["memory", "memory_type_id", "recall_digest", "recall"],
+            // 0040's, then the limits 0044 gives a run.
+            "runs" => &[
+                "memory",
+                "memory_type_id",
+                "recall_digest",
+                "recall",
+                "max_turns",
+                "max_output_tokens",
+                "max_uncached_input_tokens",
+                "max_cache_read_input_tokens",
+            ],
             "run_tool_calls" => &["memory_type_id"],
             _ => &[],
         };
-        assert_eq!(added, expected, "{table}: the columns 0040 adds");
+        assert_eq!(
+            added, expected,
+            "{table}: the columns 0040 and the migrations after it add"
+        );
     }
     let memory: (String, Option<Vec<u8>>, Option<String>, Option<String>) =
         sqlx::query_as("SELECT memory, memory_type_id, recall, recall_digest FROM runs")

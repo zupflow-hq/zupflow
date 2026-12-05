@@ -1408,7 +1408,24 @@ async fn start_session_run(
         .iter()
         .map(|waiting| ChannelMessageId::from_uuid(waiting.message))
         .collect();
+    // A channel run takes its agent's limits as they are now, in this
+    // transaction: like its session's model and tools, they are the run's
+    // from here on.
+    let limits = sqlx::query(
+        "SELECT max_turns, max_output_tokens, max_uncached_input_tokens, max_cache_read_input_tokens \
+         FROM agents WHERE organization_id = ? AND workspace_id = ? AND id = ?",
+    )
+    .bind(organization_id.uuid())
+    .bind(workspace_id.uuid())
+    .bind(place.agent_id.uuid())
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(failed("start_run"))?
+    .map(|row| crate::agents::limits_from(&row).map_err(corrupt))
+    .transpose()?
+    .unwrap_or_default();
     let new_run = NewRun {
+        limits,
         agent_id: place.agent_id,
         session_id,
         trigger: RunTrigger::Channel,

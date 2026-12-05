@@ -21,7 +21,12 @@ The server reads only environment variables. An invalid, empty or non-UTF-8 valu
 | `ZUPFLOW_OIDC_AUDIENCE` | with `oidc` | The Console's client ID. |
 | `ZUPFLOW_OIDC_JWKS_URL` | discovery | The provider's keys, to skip discovery. |
 | `ZUPFLOW_MODEL_PROVIDER` | none | `providers` to reach OpenAI, Anthropic and OpenRouter; `scripted` for local work only. Unset, runs fail `model_unavailable`. |
-| `ZUPFLOW_MAX_TURNS` | `10` | The most turns a run takes before it fails `too_many_turns`, from 1 to 500. Raise it for agents that do long work through tools. Unlike the others, a value that isn't such a number is ignored and the default is used. |
+| `ZUPFLOW_MAX_TURNS` | `10` | The most turns a run takes before it fails `too_many_turns`, from 1 to 500, for agents that set no `max_turns` of their own. Raise it for agents that do long work through tools. Unlike the others, a value that isn't such a number is ignored and the default is used. |
+| `ZUPFLOW_MAX_RUN_OUTPUT_TOKENS` | none | The most tokens a run's model writes before the run fails `token_limit`, for agents that set no `max_output_tokens`. A whole number, 1 or more. |
+| `ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS` | none | The same for the tokens a run's model reads outside its provider's prompt cache. |
+| `ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS` | none | The same for the tokens a run's model reads from its provider's prompt cache. |
+
+The four run limits are the deployment's defaults: an [agent's own limits](/concepts/agents/#limits) take their place, count by count, and a run can only be started tighter than its agent. They are read when a run takes each step, so a run started before a default changed follows the new one for the counts its agent left unset.
 
 `ZUPFLOW_MODELS` and `ZUPFLOW_API_KEY_HASH_KEY` are retired: set, they stop startup with a message naming the replacement.
 

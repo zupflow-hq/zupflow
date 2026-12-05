@@ -14,6 +14,7 @@ import {
 } from "@zupflow/sdk";
 import { FAKE_SCOPES } from "./fake-channel";
 import { newId } from "./ids";
+import { runLimits } from "./limits";
 import type {
   AgentRow,
   ChannelConnectionRow,
@@ -358,6 +359,7 @@ function seedChannelRuns(db: Db, nowMs: number, rng: Rng, seed: ChannelRunSeed):
     input: origin.text,
     output,
     usage: runUsage,
+    limits: runLimits(agent),
     error: null,
     created_at: at(agoMs),
     started_at: at(agoMs - 600),

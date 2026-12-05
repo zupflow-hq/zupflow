@@ -3982,6 +3982,62 @@ describe("model providers", () => {
     expect(elsewhere.status).toBe(404);
   });
 
+  it("stops a run at its limits, before the request that would pass them", async () => {
+    const { advanceRun } = await import("./runner");
+    const sandbox = ws("acme-sandbox");
+    const granted = must(
+      db().agents.find(
+        (a) =>
+          a.organization_id === northwind() &&
+          a.workspace_id === sandbox.id &&
+          a.status === "active" &&
+          db().grants.some((g) => g.workspace_id === sandbox.id && g.agent_id === a.id),
+      ),
+    );
+    const drive = async (limits: {
+      max_turns?: number;
+      max_output_tokens?: number;
+      max_cache_read_input_tokens?: number;
+    }) => {
+      await owner.agents.update(sandbox.id, granted.id, { limits });
+      const started = await owner.runs.create(sandbox.id, granted.id, { input: "Find this week's open items" });
+      const run = must(
+        db().runs.find(
+          (r) => r.organization_id === northwind() && r.workspace_id === sandbox.id && r.id === started.id,
+        ),
+      );
+      // Past the mock's own chance of a model that doesn't answer, and approving whatever waits.
+      for (let i = 0; i < 60 && !["completed", "failed", "cancelled"].includes(run.status); i++) {
+        if (run.status === "waiting_for_approval") run.status = "running";
+        advanceRun(db(), run, new Date().toISOString(), () => 0.5);
+      }
+      return run;
+    };
+    // One turn allowed: the model's first answer asks for a tool, and the run stops rather than ask again.
+    const turns = await drive({ max_turns: 1 });
+    expect([turns.status, turns.error?.code]).toEqual(["failed", "too_many_turns"]);
+    expect(turns.attempts.map((a) => a.committed)).toEqual([true]);
+    expect(turns.usage.model_attempts).toBe(1);
+    // A token limit is checked the same way, between requests: the answer that crosses it is counted.
+    const output = await drive({ max_output_tokens: 1 });
+    expect([output.status, output.error?.code]).toEqual(["failed", "token_limit"]);
+    expect(output.usage.output_tokens).toBeGreaterThanOrEqual(1);
+    expect(output.attempts).toHaveLength(1);
+    const ending = timelineOf(db(), output).at(-1);
+    expect(ending?.type === "run.failed" ? [ending.data.error.code, ending.data.usage] : null).toEqual([
+      "token_limit",
+      output.usage,
+    ]);
+    // What the cache served is a count of its own: the first request reads none of it.
+    const cached = await drive({ max_cache_read_input_tokens: 1 });
+    expect([cached.status, cached.error?.code, cached.attempts.length]).toEqual(["failed", "token_limit", 2]);
+    expect(cached.usage.cache_read_input_tokens).toBeGreaterThanOrEqual(1);
+    // Under its limits, the same run finishes.
+    const roomy = await drive({ max_turns: 20, max_output_tokens: 1_000_000 });
+    expect(roomy.status).toBe("completed");
+    await owner.agents.update(sandbox.id, granted.id, { limits: null });
+  });
+
   it("starts a run on its agent's model, and fails it when the provider refuses the connection's key", async () => {
     const { advanceRun } = await import("./runner");
     const qa = ws("qa-playground");

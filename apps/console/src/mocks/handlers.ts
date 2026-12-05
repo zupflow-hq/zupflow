@@ -113,6 +113,7 @@ import {
   workspaceAccess,
 } from "./http";
 import { hashReference, isId, newId, newReference } from "./ids";
+import { agentLimits, LimitAboveAgent, limitsInput, runLimits } from "./limits";
 import { agentMemory, agentMemoryInput, createMemoryHandlers } from "./memory";
 import type {
   AgentRow,
@@ -897,6 +898,18 @@ function webhookCursor<T extends z.ZodType>(cursor: string | null, scope: string
   throw new ApiFailure(400, "validation_failed", "Some fields are invalid.", {
     cursor: "Not a cursor from this list.",
   });
+}
+
+/** The limits a run starts with; one it asks for above its agent's is `422 limit_above_agent`, naming it. */
+function startLimits(agent: AgentRow, input: Parameters<typeof runLimits>[1]): ReturnType<typeof runLimits> {
+  try {
+    return runLimits(agent, input);
+  } catch (error) {
+    if (!(error instanceof LimitAboveAgent)) throw error;
+    throw new ApiFailure(422, "limit_above_agent", "A run's limits can be tighter than its agent's, never looser.", {
+      [`limits.${error.field}`]: `Use ${error.most} or less: the most this agent's runs may take.`,
+    });
+  }
 }
 
 const nextWebhookCursor = (scope: string, position: unknown) => encodeToolCursor(JSON.stringify({ scope, position }));
@@ -2336,6 +2349,7 @@ export function createHandlers(apiBase: string) {
             description: z.string().trim().max(280),
             model_id: idOf("model").nullable().optional(),
             ...agentMemoryInput,
+            limits: limitsInput.nullable().optional(),
             instructions: z.string().max(20_000),
           }),
         );
@@ -2350,6 +2364,7 @@ export function createHandlers(apiBase: string) {
           description: input.description,
           model_id: modelId,
           ...memory,
+          limits: agentLimits(input.limits ?? null),
           instructions: input.instructions,
           status: "active",
           created_at: now,
@@ -2382,15 +2397,18 @@ export function createHandlers(apiBase: string) {
             description: z.string().trim().max(280).optional(),
             model_id: idOf("model").nullable().optional(),
             ...agentMemoryInput,
+            limits: limitsInput.nullable().optional(),
             instructions: z.string().max(20_000).optional(),
             status: z.enum(["active", "paused"]).optional(),
           }),
         );
-        const { model_id: modelId, memory: _memory, memory_type_id: _memoryType, ...rest } = input;
+        const { model_id: modelId, memory: _memory, memory_type_id: _memoryType, limits, ...rest } = input;
         // Everything is checked before anything changes.
         const model = modelId === undefined ? row.model_id : agentModel(access, modelId);
         const memory = agentMemory(access.org.id, row, input);
         row.model_id = model;
+        // Sent, the limits are replaced whole; runs under way keep the ones they started with.
+        if (limits !== undefined) row.limits = agentLimits(limits);
         Object.assign(row, memory);
         Object.assign(row, Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)));
         row.updated_at = new Date().toISOString();
@@ -2636,8 +2654,11 @@ export function createHandlers(apiBase: string) {
             input: z.string().trim().min(1, "Write a message.").max(8000),
             // The agent's memory as it's set, unless the run is started without it.
             memory: z.enum(RunMemory.options, "Choose agent or off.").optional(),
+            limits: limitsInput.optional(),
           }),
         );
+        // Fixed now, like the model: tighter than the agent's if the run asks, never looser.
+        const limits = startLimits(agent, input.limits);
         // Resolved once, now: the run keeps this model even if the default changes before it starts.
         const model = runModelFor(db(), agent);
         if (!model) {
@@ -2668,6 +2689,7 @@ export function createHandlers(apiBase: string) {
             model_attempts: 0,
             attempts_without_usage: 0,
           },
+          limits,
           prompt_tokens: 0,
           attempts: [],
           error: null,

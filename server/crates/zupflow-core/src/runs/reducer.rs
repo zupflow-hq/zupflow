@@ -23,7 +23,7 @@
 //! | any other, no claim held | `Claim` under a fresh claimant, or idle while another lease or a send claim is live |
 //! | a call failed for a reconnect | `Finish` failed |
 //! | a channel run whose session's memory is gone with the session | `Finish` failed |
-//! | `NeedModel` | `PrepareModel` (offering the tools frozen at the run's first attempt, [`frozen_offer`]) + call the model; `Finish` past the turn limit; `Yield` past the step budget |
+//! | `NeedModel` | `PrepareModel` (offering the tools frozen at the run's first attempt, [`frozen_offer`]) + call the model; `Finish` failed at the run's turn limit, or at one of its token limits; `Yield` past the step budget |
 //! | `AwaitModel` with its answer | `CommitTurn`; `RecordAnswer` then `Finish` failed for an answer no turn can be made of; `Finish` failed; `Yield` when the model is unavailable, `Finish` failed on the job's last attempt, or on a turn's second timeout |
 //! | `AwaitModel` without one | `PrepareModel` of a new attempt, the old one abandoned |
 //! | `NeedCall` | `Park`, or `AuthorizeCall` refusing a call waiting for approval whose installation went away; `AuthorizeCall` (send or refuse) + send; `Yield` past the step budget |
@@ -55,7 +55,9 @@ use crate::runs::transition::{
     ResolveApproval, RunEnding, SendGuard, SendLease, SendOutcome, SettleUnknown, Settlement, Steer, TransitionRequest,
     WentAway, Yield, YieldReason,
 };
-use crate::runs::{ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, NewRun, RunStatus, RunTrigger};
+use crate::runs::{
+    ApprovalDecision, CallOutcome, CallState, Failure, MemoryMode, NewRun, RunLimits, RunStatus, RunTrigger,
+};
 use crate::time::Timestamp;
 
 /// The domain of model request digests.
@@ -277,10 +279,22 @@ impl InstallationCheck {
 }
 
 /// The limits a worker runs under. Facts, so tests choose them.
+///
+/// The turn and token limits are the deployment's defaults: a run follows
+/// its own ([`Snapshot::limits`]) count by count, and these for the counts
+/// it doesn't set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// The most turns a run takes before it fails.
     pub max_turns: u32,
+    /// The most tokens a run's model writes; `None` for no limit.
+    pub max_output_tokens: Option<u64>,
+    /// The most tokens a run's model reads outside its provider's prompt
+    /// cache; `None` for no limit.
+    pub max_uncached_input_tokens: Option<u64>,
+    /// The most tokens a run's model reads from its provider's prompt
+    /// cache; `None` for no limit.
+    pub max_cache_read_input_tokens: Option<u64>,
     /// The most calls one turn may ask for; the rest are refused.
     pub max_calls_per_turn: u32,
     /// The most steps one claim takes before it yields the run.
@@ -296,6 +310,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_turns: 10,
+            max_output_tokens: None,
+            max_uncached_input_tokens: None,
+            max_cache_read_input_tokens: None,
             max_calls_per_turn: 20,
             max_steps_per_claim: 200,
             lease_ms: 5 * 60 * 1000,
@@ -353,6 +370,53 @@ pub enum UnansweredWhy {
 
 /// The failure code of a turn the provider refused or answered unusably.
 pub const MODEL_FAILED: &str = "model_failed";
+
+/// The failure code of a run that took as many turns as it may.
+pub const TOO_MANY_TURNS: &str = "too_many_turns";
+
+/// The failure code of a run whose answers took as many tokens as it may,
+/// in one of its three counts.
+pub const TOKEN_LIMIT: &str = "token_limit";
+
+impl Limits {
+    /// The run's own limits, and these for each count it doesn't set.
+    pub fn of(&self, snapshot: &Snapshot) -> RunLimits {
+        snapshot.limits.or(RunLimits {
+            max_turns: Some(self.max_turns),
+            max_output_tokens: self.max_output_tokens,
+            max_uncached_input_tokens: self.max_uncached_input_tokens,
+            max_cache_read_input_tokens: self.max_cache_read_input_tokens,
+        })
+    }
+}
+
+/// The token limit the run has reached, if any: what its answers took so
+/// far, at or past one of its three counts. With the message that names the
+/// count.
+fn token_limit_reached(limits: &RunLimits, usage: &Usage) -> Option<String> {
+    let raise = "Raise the agent's limit, or start a run with a narrower request.";
+    let uncached = usage.input_tokens.saturating_sub(usage.cache_read_input_tokens);
+    let counts = [
+        (limits.max_output_tokens, usage.output_tokens, "wrote", ""),
+        (
+            limits.max_uncached_input_tokens,
+            uncached,
+            "read",
+            " outside its provider's prompt cache",
+        ),
+        (
+            limits.max_cache_read_input_tokens,
+            usage.cache_read_input_tokens,
+            "read",
+            " from its provider's prompt cache",
+        ),
+    ];
+    counts.into_iter().find_map(|(limit, used, did, of)| {
+        limit
+            .filter(|limit| used >= *limit)
+            .map(|limit| format!("The run's model {did} {used} tokens{of}, reaching its limit of {limit}. {raise}"))
+    })
+}
 
 /// An installation as a send finds it, read again however long the run was
 /// parked (decision 0047).
@@ -1562,12 +1626,20 @@ impl Worker<'_> {
         if let Some(plan) = self.over_budget() {
             return Ok(plan);
         }
-        let limit = self.facts.limits.max_turns;
+        // The run's own limits, and the deployment's for the counts it
+        // doesn't set, against what its answers took so far. Checked here,
+        // between requests: the one that crosses a limit was answered, and
+        // is counted.
+        let limits = self.facts.limits.of(self.snapshot);
+        let limit = limits.max_turns.unwrap_or(self.facts.limits.max_turns);
         if turn >= limit {
             return Ok(self.fail(
-                "too_many_turns",
+                TOO_MANY_TURNS,
                 format!("The agent took {limit} turns without finishing. Start a run with a narrower request."),
             ));
+        }
+        if let Some(message) = token_limit_reached(&limits, &self.snapshot.usage) {
+            return Ok(self.fail(TOKEN_LIMIT, message));
         }
         self.prepare(turn, None)
     }
@@ -2317,6 +2389,7 @@ pub fn admit(
             connection_id: run.model.connection_id,
             instructions: run.instructions.clone(),
             execution_version: EXECUTION_VERSION,
+            limits: run.limits,
             channel: run.channel.clone(),
         }),
     )

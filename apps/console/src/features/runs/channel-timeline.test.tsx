@@ -91,6 +91,12 @@ const run: Run = {
     model_attempts: 1,
     attempts_without_usage: 0,
   },
+  limits: {
+    max_turns: 10,
+    max_output_tokens: null,
+    max_uncached_input_tokens: null,
+    max_cache_read_input_tokens: null,
+  },
   error: null,
   created_at: at(1),
   started_at: at(1),

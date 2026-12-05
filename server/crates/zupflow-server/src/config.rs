@@ -5,6 +5,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use zupflow_core::runs::{LimitField, RunLimits};
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// `ZUPFLOW_LISTEN`: where to listen. Defaults to loopback only.
@@ -64,6 +66,16 @@ pub struct Config {
     /// runs on this machine, as its connections' delivery URL. Empty by
     /// default; set in a build without the feature, it stops startup.
     pub local_receivers: Vec<SocketAddr>,
+    /// The limits a run follows for each count neither it nor its agent
+    /// sets. `ZUPFLOW_MAX_TURNS`: the most turns, 1 to 500 (10 unless set;
+    /// alone among the settings, a value that isn't such a number is
+    /// ignored for the default, as it always was).
+    /// `ZUPFLOW_MAX_RUN_OUTPUT_TOKENS`, `ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS`
+    /// and `ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS`: the most tokens a run's
+    /// model writes, reads outside its provider's prompt cache and reads
+    /// from it, each a whole number of 1 or more; unset, nothing limits
+    /// that count.
+    pub run_limits: RunLimits,
 }
 
 impl Config {
@@ -134,6 +146,8 @@ pub enum ConfigError {
     UnknownModelProvider,
     #[error("ZUPFLOW_SLACK_API_URL must be an https:// URL like https://slack.com/api, with no query")]
     InvalidSlackApiUrl,
+    #[error("{name} must be a whole number of tokens, 1 or more, or unset for no limit")]
+    InvalidRunLimit { name: &'static str },
     #[error(
         "ZUPFLOW_DEV_LOCAL_RECEIVERS must be comma-separated loopback origins with a port, like \
          http://127.0.0.1:8787, with no path"
@@ -272,6 +286,33 @@ impl Config {
                 receivers
             }
         };
+        let mut run_limits = RunLimits {
+            // Read as it always was: unset, empty or not a number from 1 to
+            // 500, it is the default.
+            max_turns: Some(crate::run_engine::max_turns_from(get("ZUPFLOW_MAX_TURNS")?.as_deref())),
+            ..RunLimits::default()
+        };
+        for (name, field) in [
+            ("ZUPFLOW_MAX_RUN_OUTPUT_TOKENS", LimitField::MaxOutputTokens),
+            (
+                "ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS",
+                LimitField::MaxUncachedInputTokens,
+            ),
+            (
+                "ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS",
+                LimitField::MaxCacheReadInputTokens,
+            ),
+        ] {
+            if let Some(value) = set(name)? {
+                let tokens = value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|tokens| RunLimits::in_range(field, *tokens))
+                    .ok_or(ConfigError::InvalidRunLimit { name })?;
+                run_limits.set(field, Some(tokens));
+            }
+        }
         Ok(Self {
             listen,
             log,
@@ -284,6 +325,7 @@ impl Config {
             model_provider,
             slack_api,
             local_receivers,
+            run_limits,
         })
     }
 
@@ -693,6 +735,68 @@ mod tests {
                 name: "ZUPFLOW_MODEL_PROVIDER"
             })
         ));
+    }
+
+    #[test]
+    fn limits_runs_by_default_only_as_far_as_it_is_told() {
+        use zupflow_core::runs::RunLimits;
+
+        assert_eq!(
+            oidc_with(&[]).expect("defaults").run_limits,
+            RunLimits {
+                max_turns: Some(10),
+                ..RunLimits::default()
+            },
+            "ten turns, and no limit on tokens, unless set"
+        );
+        let set = oidc_with(&[
+            ("ZUPFLOW_MAX_TURNS", "60"),
+            ("ZUPFLOW_MAX_RUN_OUTPUT_TOKENS", " 40000 "),
+            ("ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS", "500000"),
+            ("ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS", "1"),
+        ])
+        .expect("valid");
+        assert_eq!(
+            set.run_limits,
+            RunLimits {
+                max_turns: Some(60),
+                max_output_tokens: Some(40_000),
+                max_uncached_input_tokens: Some(500_000),
+                max_cache_read_input_tokens: Some(1),
+            }
+        );
+        // The turn limit is read as it always was: what isn't a number from
+        // 1 to 500 is the default.
+        for lenient in ["0", "501", "many", ""] {
+            assert_eq!(
+                oidc_with(&[("ZUPFLOW_MAX_TURNS", lenient)])
+                    .expect("ignored")
+                    .run_limits
+                    .max_turns,
+                Some(10),
+                "{lenient:?}"
+            );
+        }
+        // A token limit that isn't one stops startup, as every other setting does.
+        for name in [
+            "ZUPFLOW_MAX_RUN_OUTPUT_TOKENS",
+            "ZUPFLOW_MAX_RUN_UNCACHED_INPUT_TOKENS",
+            "ZUPFLOW_MAX_RUN_CACHE_READ_INPUT_TOKENS",
+        ] {
+            for bad in ["0", "-1", "1.5", "many", "1000000000001"] {
+                assert!(
+                    matches!(
+                        oidc_with(&[(name, bad)]),
+                        Err(ConfigError::InvalidRunLimit { name: refused }) if refused == name
+                    ),
+                    "{name}={bad}"
+                );
+            }
+            assert!(
+                matches!(oidc_with(&[(name, "")]), Err(ConfigError::Empty { .. })),
+                "{name}"
+            );
+        }
     }
 
     #[test]
