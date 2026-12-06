@@ -415,6 +415,10 @@ impl<P: ToolPort> Driver<'_, P> {
     ) -> Outcome {
         // An answer this worker holds to an attempt the run moved on from.
         let mut late: Option<LateAnswer> = None;
+        // How this worker leaves the run to another, once the answer it
+        // holds is counted: it can't make a turn of it, and the worker that
+        // takes the run on asks again.
+        let mut leaving: Option<Outcome> = None;
         // Every step commits or reloads; a run that keeps conflicting is
         // given back rather than worked forever.
         let budget = self.limits.max_steps_per_claim.saturating_mul(4).saturating_add(16);
@@ -461,11 +465,23 @@ impl<P: ToolPort> Driver<'_, P> {
                 Plan::Idle(Idle::Recorded) => {
                     if sent.take().is_none() {
                         late = None;
+                        if let Some(outcome) = leaving.take() {
+                            return outcome;
+                        }
                     }
                     continue;
                 }
                 Plan::Idle(Idle::Finished | Idle::AwaitingApproval) => return Outcome::Complete,
-                Plan::Idle(Idle::Busy { until }) => return Outcome::Postpone(until),
+                Plan::Idle(Idle::Busy { until }) => {
+                    // Another worker has the run. An answer held here is
+                    // counted before this one stands back.
+                    if let Some(answer) = model.take().and_then(|asked| asked.late()) {
+                        late = Some(answer);
+                        leaving = Some(Outcome::Postpone(until));
+                        continue;
+                    }
+                    return Outcome::Postpone(until);
+                }
                 // This worker's claim ran out or another worker took the
                 // run: claim it again, as a new claimant, if it's free.
                 Plan::Idle(Idle::Lost) => {
@@ -478,6 +494,13 @@ impl<P: ToolPort> Driver<'_, P> {
             let operation = request.operation();
             let worker_step = request.guards().owner.is_some() || matches!(operation, Operation::Claim(_));
             if worker_step && !self.extend_job().await {
+                // The job is another worker's now. An answer held here is
+                // counted before this one lets go.
+                if let Some(answer) = model.take().and_then(|asked| asked.late()) {
+                    late = Some(answer);
+                    leaving = Some(Outcome::Leave);
+                    continue;
+                }
                 return Outcome::Leave;
             }
             let applied = match self
@@ -526,7 +549,12 @@ impl<P: ToolPort> Driver<'_, P> {
                 Operation::RecordOutcome(_) => *sent = None,
                 // A late answer's, unless the run still waits on the attempt:
                 // then the answer is the reducer's own to fail the run on.
-                Operation::RecordAnswer(_) => late = None,
+                Operation::RecordAnswer(_) => {
+                    late = None;
+                    if let Some(outcome) = leaving.take() {
+                        return outcome;
+                    }
+                }
                 Operation::CommitTurn(_) | Operation::Yield(_) | Operation::Finish(_) => *model = None,
                 _ => {}
             }

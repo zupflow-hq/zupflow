@@ -306,6 +306,65 @@ async fn refuses_the_writes_of_a_worker_whose_lease_ran_out() {
 }
 
 #[tokio::test]
+async fn counts_an_answer_held_when_another_worker_has_claimed_but_not_yet_asked() {
+    let setup = setup(&[("Main", "tk_main")]).await;
+    let run = setup.start("hello").await;
+    // A has the model's answer when its lease runs out; B claims the run
+    // and hasn't asked the model again yet. The run still names A's
+    // attempt, so A's answer isn't late: A just can't commit it.
+    let takeover = setup
+        .kit
+        .take_over(
+            Point::Before(Write::CommitTurn),
+            Some(Point::Before(Write::PrepareModel)),
+        )
+        .await;
+    takeover.a_gate.release();
+    assert!(takeover.a.finish().await);
+    let stale: Vec<(Write, Option<u64>)> = setup
+        .kit
+        .faults
+        .committed_since(takeover.lease_ran_out, Worker::A)
+        .iter()
+        .map(|attempted| (attempted.write, attempted.epoch))
+        .collect();
+    assert_eq!(
+        stale,
+        [(Write::RecordAnswer, None)],
+        "A counts the answer it holds, under no claim, and commits nothing else"
+    );
+    takeover.b_gate.unwrap().release();
+    assert!(takeover.b.unwrap().finish().await);
+    assert_eq!(setup.get(run).await["status"], "completed");
+    let (org, ws) = setup.scope();
+    let progress = setup.kit.progress(org, ws, run).await;
+    assert_eq!(progress.turns.len(), 1, "the turn is committed once, B's");
+    let attempts: Vec<(u32, ModelAttemptState, bool)> = progress
+        .model_attempts
+        .iter()
+        .map(|attempt| (attempt.attempt, attempt.state, attempt.usage.is_some()))
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            (1, ModelAttemptState::Abandoned, true),
+            (2, ModelAttemptState::Answered, true)
+        ],
+        "A's answer is counted on its own attempt"
+    );
+    let answers = setup.kit.faults.answers();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(accounted_tokens(&progress), produced_tokens(&answers));
+    assert_eq!(
+        (
+            progress.run.usage.model_attempts,
+            progress.run.usage.attempts_without_usage
+        ),
+        (2, 0)
+    );
+}
+
+#[tokio::test]
 async fn counts_an_answer_that_arrives_after_a_cancel() {
     let setup = setup(&[("Main", "tk_main")]).await;
     let run = setup.start("hello").await;
